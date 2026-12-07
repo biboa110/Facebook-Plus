@@ -64,6 +64,10 @@ static NSString *const kSuiteName = @"com.shajon.fbplus";
         FBPKeyHideSidebarAlsoFromMeta : @NO,
         FBPKeyGlassTabBar      : @NO,
         FBPKeyDisableHDR       : @NO,
+        // Off by default: a cosmetic badge is opt-in, and it does nothing
+        // until the user also enters their exact display name.
+        FBPKeyFakeVerifiedBadge : @NO,
+        FBPKeyFakeVerifiedName  : @"",
         // Off by default: this unlocks Facebook's paid subscriber UI (and the
         // Meta AI quotas) for preview, so it stays a deliberate opt-in rather
         // than something installing the tweak silently switches on.

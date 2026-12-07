@@ -1,3 +1,5 @@
+"alert.fakeverifiedname.message" = "Nhập tên hiển thị của bạn đúng như Facebook đang hiện — cùng chính tả, dấu và khoảng trắng. Huy hiệu chỉ hiện bên cạnh đúng tên đó.";
+"alert.fakeverifiedname.placeholder" = "Tên hiển thị của bạn";
 "alert.metaplus.confirm" = "Bật";
 "alert.metaplus.message" = "Tùy chọn này mở khóa các tính năng trả phí chỉ để xem trước. Nếu bạn sử dụng tính năng gửi dữ liệu đến máy chủ Facebook (chẳng hạn như thả cảm xúc kim cương hoặc tim trên tin), tài khoản của bạn có thể bị tạm khóa.";
 "alert.metaplus.title" = "Bật Facebook Plus?";
@@ -32,6 +34,7 @@
 "common.cancel" = "Hủy";
 "common.confirm" = "Xác nhận";
 "common.ok" = "OK";
+"common.save" = "Lưu";
 
 
 "confirm.comment.message" = "Đăng bình luận này ngay bây giờ?";
@@ -125,6 +128,7 @@
 
 
 "footer.confirm" = "Một lời nhắc xuất hiện trước khi thao tác diễn ra. Hủy sẽ dừng lại.";
+"footer.fakeverified" = "Chỉ hiện trên máy này, để cho đẹp. Đây không phải xác minh của Meta và người khác không thấy.";
 "footer.feedClutter" = "Ẩn các mục “Những người bạn có thể biết / Nhóm nên tham gia / Dành cho bạn” trên bảng tin.";
 "footer.metaplus" = "Chỉ xem trước. Các tính năng phía máy chủ sẽ không hoạt động.";
 "footer.plusmode" = "Trực tiếp kích hoạt tính năng ngay lập tức.\nDùng thử mô phỏng thời gian dùng thử đang hoạt động trong ứng dụng.";
@@ -184,6 +188,11 @@
 "row.downloadreels.title" = "Tải Reels";
 "row.downloadstories.desc" = "Hiện nút tải xuống khi xem Story.";
 "row.downloadstories.title" = "Tải Story";
+"row.fakeverified.desc" = "Hiện dấu tích xanh bên cạnh tên hiển thị của bạn trên bài đăng và bình luận của bạn. Chỉ hiện trên máy này.";
+"row.fakeverified.title" = "Huy hiệu xác minh giả";
+"row.fakeverifiedname.desc" = "Tên hiển thị chính xác mà huy hiệu khớp theo.";
+"row.fakeverifiedname.notset" = "Chưa đặt";
+"row.fakeverifiedname.title" = "Tên xác minh";
 "row.feedlike.desc" = "Yêu cầu xác nhận trước khi gửi lượt thích trên bảng tin và Reels.";
 "row.feedlike.title" = "Xác nhận lượt thích";
 "row.fonts.desc" = "Đổi phông chữ văn bản của ứng dụng.";

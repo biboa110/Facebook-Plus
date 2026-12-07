@@ -82,6 +82,7 @@ static NSString *const kActionDownloads   = @"downloads";
 static NSString *const kActionLogExport  = @"logExport";
 static NSString *const kActionLogClear   = @"logClear";
 static NSString *const kActionPlusMode   = @"plusMode";
+static NSString *const kActionFakeVerifiedName = @"fakeVerifiedName";
 
 static NSString *const kCellIdentifier = @"fbp.settings.row";
 static NSString *const kTelegramURL    = @"https://t.me/ReFacebookPlus";
@@ -798,11 +799,31 @@ static NSDictionary *FBPCacheScheduleRow(void) {
     return row;
 }
 
+// The fake verified badge's display name. Shows the stored name as its
+// trailing value (or "Not set" when empty); tapping it opens a prompt to
+// type the name exactly as Facebook shows it (see
+// presentFakeVerifiedNamePrompt). Frozen while the badge toggle is off, so
+// it cannot invite a change that does nothing.
+static NSDictionary *FBPVerifiedBadgeNameRow(void) {
+    NSMutableDictionary *row =
+        [FBPActionRow(kActionFakeVerifiedName, FBPL(@"row.fakeverifiedname.title"),
+                      FBPL(@"row.fakeverifiedname.desc"), @"checkmark.seal.fill", NO) mutableCopy];
+
+    NSString *name = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedName];
+    name = [name stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    row[kRowValue] = name.length ? name : FBPL(@"row.fakeverifiedname.notset");
+
+    if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) row[kRowDisabled] = @YES;
+    return row;
+}
+
 /// YES when turning this switch changes whether *other* rows are usable, so the
 /// table has to be redrawn rather than just the switch moved.
 static BOOL FBPRowGatesOtherRows(NSString *key) {
     return [key isEqualToString:FBPKeyMetaPlus] ||
-           [key isEqualToString:FBPKeyAutoClearCache];
+           [key isEqualToString:FBPKeyAutoClearCache] ||
+           [key isEqualToString:FBPKeyFakeVerifiedBadge];
 }
 
 #pragma mark - Category definitions
@@ -879,6 +900,10 @@ static NSArray<NSDictionary *> *FBPCategoryCatalog(void) {
             FBPSection(nil, @[
                 FBPSwitchRow(FBPKeyGlassTabBar, FBPL(@"row.glasstabbar.title"), FBPL(@"row.glasstabbar.desc"), @"circle.hexagongrid"),
                 FBPSwitchRow(FBPKeyDisableHDR, FBPL(@"row.disablehdr.title"), FBPL(@"row.disablehdr.desc"), @"sun.max"),
+            ]),
+            FBPSection(FBPL(@"footer.fakeverified"), @[
+                FBPSwitchRow(FBPKeyFakeVerifiedBadge, FBPL(@"row.fakeverified.title"), FBPL(@"row.fakeverified.desc"), @"checkmark.seal.fill"),
+                FBPVerifiedBadgeNameRow(),
             ]),
             FBPSection(nil, @[
                 FBPActionRow(kActionAppIcon, FBPL(@"row.appicon.title"), FBPL(@"row.appicon.desc"), @"app.badge.fill", NO),
@@ -1045,6 +1070,8 @@ static NSArray<NSDictionary *> *FBPCategories(void) {
         [FBPToastManager.shared showMessage:FBPL(@"toast.logCleared") success:YES];
     } else if ([action isEqualToString:kActionPlusMode]) {
         [self presentPlusModePicker];
+    } else if ([action isEqualToString:kActionFakeVerifiedName]) {
+        [self presentFakeVerifiedNamePrompt];
     } else if ([action isEqualToString:kActionCacheSchedule]) {
         [self presentCacheSchedulePicker];
     }
@@ -1084,6 +1111,48 @@ static NSArray<NSDictionary *> *FBPCategories(void) {
     sheet.popoverPresentationController.sourceRect =
         CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 0, 0);
     [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Prompt to type the display name the fake verified badge matches. The
+// match is exact, so the field is prefilled with the stored name and the
+// saved value is trimmed; an empty save clears the name, which also
+// disables the badge until a name is entered again.
+- (void)presentFakeVerifiedNamePrompt {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:FBPL(@"row.fakeverifiedname.title")
+                         message:FBPL(@"alert.fakeverifiedname.message")
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = FBPL(@"alert.fakeverifiedname.placeholder");
+        textField.text = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedName];
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.autocapitalizationType = UITextAutocapitalizationTypeWords;
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.cancel")
+                                              style:UIAlertActionStyleCancel handler:nil]];
+
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.save")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *name = alert.textFields.firstObject.text ?: @"";
+        name = [name stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [FBPPrefs.shared setString:name forKey:FBPKeyFakeVerifiedName];
+        [FBPPrefs.shared commit];
+        [weakSelf reloadCurrentCategory];
+    }]];
+
+    alert.view.tintColor = UIColor.systemBlueColor;
+
+    // iPad: anchor the popover to the centre of the screen so it does not crash
+    // for want of a source view.
+    alert.popoverPresentationController.sourceView = self.view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 0, 0);
+    [self presentViewController:alert animated:YES completion:nil];
 }
 
 // Action sheet to pick the Facebook Plus unlock method. "Direct" forces the

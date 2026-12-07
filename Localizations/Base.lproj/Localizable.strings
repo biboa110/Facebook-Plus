@@ -1,3 +1,5 @@
+"alert.fakeverifiedname.message" = "Enter your display name exactly as Facebook shows it — same spelling, accents and spaces. The badge only appears next to that exact name.";
+"alert.fakeverifiedname.placeholder" = "Your display name";
 "alert.metaplus.confirm" = "Enable";
 "alert.metaplus.message" = "This unlocks paid features for preview only. If you use features that interact with Facebook servers (such as diamond or heart reactions on stories), your account may be suspended.";
 "alert.metaplus.title" = "Enable Facebook Plus?";
@@ -32,6 +34,7 @@
 "common.cancel" = "Cancel";
 "common.confirm" = "Confirm";
 "common.ok" = "OK";
+"common.save" = "Save";
 
 
 "confirm.comment.message" = "Publish this comment now?";
@@ -125,6 +128,7 @@
 
 
 "footer.confirm" = "A prompt appears before the action goes through. Cancel stops it.";
+"footer.fakeverified" = "Local only, for looks. This is not Meta verification and nobody else sees it.";
 "footer.feedClutter" = "Hides the “you may know / should join / for you” units.";
 "footer.metaplus" = "Preview only. Server-side features will not work.";
 "footer.plusmode" = "Direct forces the features on outright.\nTrial makes the app simulate an active trial.";
@@ -184,6 +188,11 @@
 "row.downloadreels.title" = "Download Reels";
 "row.downloadstories.desc" = "Show the download button while viewing Stories.";
 "row.downloadstories.title" = "Download Stories";
+"row.fakeverified.desc" = "Shows a blue check next to your own display name on your posts and comments. Only visible on this device.";
+"row.fakeverified.title" = "Fake Verified Badge";
+"row.fakeverifiedname.desc" = "The exact display name the badge matches.";
+"row.fakeverifiedname.notset" = "Not set";
+"row.fakeverifiedname.title" = "Verified Name";
 "row.feedlike.desc" = "Asks before sending a like on feed posts and Reels.";
 "row.feedlike.title" = "Confirm Like";
 "row.fonts.desc" = "Change the app’s text font.";
