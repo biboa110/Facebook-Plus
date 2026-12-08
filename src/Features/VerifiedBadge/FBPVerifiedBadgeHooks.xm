@@ -2197,13 +2197,13 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
 
 - (void)setAttributedString:(NSAttributedString *)attributedString {
     %orig;
-    FBPAttachBadgeForViewIfMatch(self);
+    FBPAttachBadgeForViewIfMatch((UIView *)self);
     FBPRequestVerifiedBadgeScan();
 }
 
 - (void)setAttributedText:(NSAttributedString *)attributedText {
     %orig;
-    FBPAttachBadgeForViewIfMatch(self);
+    FBPAttachBadgeForViewIfMatch((UIView *)self);
     FBPRequestVerifiedBadgeScan();
 }
 
@@ -2217,7 +2217,8 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
     // its view (the profile name's Bloks text paints through a layer).
     // When the delegate is not a view, the debounced scan below is the
     // backstop.
-    id delegate = self.delegate;
+    // FBRichTextLayer is forward-declared: reach its delegate untyped.
+    id delegate = [(id)self delegate];
     if ([delegate isKindOfClass:UIView.class]) FBPAttachBadgeForViewIfMatch((UIView *)delegate);
     FBPRequestVerifiedBadgeScan();
 }
