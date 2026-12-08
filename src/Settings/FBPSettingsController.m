@@ -546,6 +546,40 @@ static CGFloat FBPTitleFontSize(NSString *text, CGFloat availableWidth) {
             valueLabel.text = value;
             [pieces addObject:valueLabel];
         }
+        // Self-test for the fake verified badge: when the toggle is on and
+        // a name is saved, the same blue check that should appear next to
+        // the name in the feed is drawn right after the stored name here,
+        // in plain UIKit (which is known to work — the rows themselves
+        // render). If this shows but the feed/profile badge does not, the
+        // tweak is loaded and the stored name is right, and the problem
+        // is Facebook's ComponentKit rendering layer, not the toggle or
+        // the name. Cells are rebuilt on reuse (see prepareForReuse), so
+        // a stale badge cannot survive a reload.
+        if ([row[kRowKey] isEqualToString:kActionFakeVerifiedName] &&
+            FBPEnabled(FBPKeyFakeVerifiedBadge)) {
+            NSString *savedName = [[FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedName]
+                stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (savedName.length) {
+                UIImage *badgeImage = [UIImage fbp_symbolNamed:@"checkmark.seal.fill"
+                                                          size:16
+                                                        weight:UIImageSymbolWeightSemibold];
+                if (!badgeImage) badgeImage = [UIImage systemImageNamed:@"checkmark.seal.fill"];
+                if (badgeImage) {
+                    UIImageView *badgeView = [[UIImageView alloc] initWithImage:badgeImage];
+                    badgeView.contentMode = UIViewContentModeScaleAspectFit;
+                    badgeView.tintColor = [UIColor colorWithRed:24.0 / 255.0
+                                                          green:119.0 / 255.0
+                                                           blue:242.0 / 255.0
+                                                          alpha:1.0];
+                    [badgeView setContentHuggingPriority:UILayoutPriorityRequired
+                                                 forAxis:UILayoutConstraintAxisHorizontal];
+                    [badgeView setContentCompressionResistancePriority:UILayoutPriorityRequired
+                                                              forAxis:UILayoutConstraintAxisHorizontal];
+                    [pieces addObject:badgeView];
+                }
+            }
+        }
         // The unlock-method row opens an action sheet, so it gets the up/down
         // menu glyph rather than the push chevron the other rows use.
         BOOL isPicker = [row[kRowKey] isEqualToString:kActionPlusMode] ||
