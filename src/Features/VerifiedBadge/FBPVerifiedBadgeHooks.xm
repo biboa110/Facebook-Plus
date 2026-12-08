@@ -275,6 +275,54 @@
 //     (~23pt for a 15pt badge) and the overlay stays centred in
 //     it; the Settings self-test badge drops from 20pt to 16pt to
 //     match the new feed size.
+//   * Root cause 13 — the profile-feed header's overlay is suppressed
+//     by a STALE badge (build #18, log exported 18:38 08/12/26).
+//     The profile-feed header (330pt view) got "attach inline+overlay"
+//     once at 18:33, then on a later pass only "attach inline" — with
+//     no following overlay line — while the same post's 286pt
+//     post-detail header re-logs "inline+overlay" on every pass, and
+//     the screenshots show the feed header with the gap but no check.
+//     In FBPAttachBadgeForMatch the only exits between the inline log
+//     and the overlay attach are the off-screen return (impossible:
+//     the badge point is ~x=119 on a 430pt screen, and it attached
+//     fine at the same point one pass earlier) and the window-wide
+//     same-line dedupe's silent return — so the dedupe found a badge
+//     within 6pt of the target centre on ANOTHER host. That badge is
+//     stale: when Facebook rebuilds a feed cell, the old badge survives
+//     on its old superview (still mounted in the key window at the
+//     same point — the dedupe search starts at the key window, so a
+//     detached host could never be found) while the live header is a
+//     new view on a new superview. The dedupe keys ONLY on the badge's
+//     window point, so it cannot tell the stale badge from the live
+//     one, and the live header keeps the gap but never gets its
+//     overlay. Fixed: a well-placed existing badge only suppresses
+//     the attach when it is LIVE — shown, its window rect on screen,
+//     and its host still displaying this occurrence (a matching child
+//     or the inline spacer). A stale badge is removed and the current
+//     host gets its own. Same check in the UILabel fast path.
+//   * Root cause 14 — post/comment badges take ~4-5s to appear
+//     (user report 18:40 08/12/26). The triggers (cell layout,
+//     didMoveToWindow, viewDidAppear) all fire when the screen
+//     MOUNTS, but the header text arrives asynchronously — the model
+//     sets the name after the cell mounts — so the first scan (0.3s
+//     debounce + 0.75s throttle) finds nothing, and nothing
+//     re-triggers until an incidental layout/scroll seconds later.
+//     There was no hook on the text being set for non-UILabel views
+//     (only the UILabel fast path had setText:/setAttributedText:).
+//     Fixed: hook FBRichTextComponentView -setAttributedString: /
+//     -setAttributedText: (and FBRichTextLayer -setAttributedString:
+//     best-effort) to request a scan the moment the text lands; the
+//     request is debounced and the scan throttled, so a burst of sets
+//     costs one pass, and the worst case after the text arrives is
+//     ~1s instead of ~4-5s.
+//   * Root cause 15 — badge still a touch too big (user report
+//     18:40 08/12/26: "tích nhỏ tí ngồi ngang vs tên"). Build #18
+//     sizes were post/comment 15pt, top bar 17pt, profile 20pt.
+//     Fixed: the size is now the name font size minus 2pt, clamped
+//     13-19pt (post 13pt, comment 13pt, top bar 15pt, profile 19pt),
+//     still centred on the name's cap height (root cause 12) so it
+//     sits level with the name; the inline spacer auto-sizes from
+//     the new size (badge + 4pt each side), so the gap stays clear.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -290,8 +338,12 @@
 //      name as a standalone name, attaching the badge to that view's
 //      SUPERVIEW at the right edge of the name.
 //   3. Triggers: UICollectionViewCell -layoutSubviews, UIView
-//      -didMoveToWindow, and UIViewController -viewDidAppear:,
-//      debounced ~0.3s and throttled to one pass per 0.75s.
+//      -didMoveToWindow, UIViewController -viewDidAppear:, and the
+//      rich-text setters (FBRichTextComponentView -setAttributedString: /
+//      -setAttributedText:, FBRichTextLayer -setAttributedString: —
+//      root cause 14: the text arrives after the cell mounts, so a
+//      scan must also fire when the text lands), debounced ~0.3s and
+//      throttled to one pass per 0.75s.
 //
 // Honest limitation: where the badge cannot go inline, it is an
 // OVERLAY — drawn on top of the text, it does not push the following
@@ -345,6 +397,12 @@ static UIWindow *FBPVerifiedBadgeKeyWindow(void);
 // resolver (used by both attach paths) needs it.
 static NSString *FBPViewDisplayText(UIView *view);
 
+// Defined with the scan / inline sections below; the dedupe-liveness
+// check (used by both attach paths, root cause 13) needs them too.
+static BOOL FBPViewMatchesName(UIView *view, NSString *target, NSRange *outRange,
+                               NSString * _Nullable *outText);
+static BOOL FBPHostHasInlineSpacer(UIView *host, NSString *target);
+
 /// YES when `name` is one of the tweak's own classes. The tweak prefixes
 /// its classes "FBP" + an uppercase word (FBPSettings, FBPTable, ...),
 /// but Facebook's own classes also contain the substring "FBP" —
@@ -379,15 +437,17 @@ static UIColor *FBPVerifiedBadgeBlue(void) {
 // the name's own scale, not tower over it — the old rule (~1.2x
 // the font, clamped 20-24pt) made a 15pt post header wear a 20pt
 // badge, taller than the name's cap height, and the user called
-// it too big and too low (root cause 12). Now the side IS the
-// font size, clamped 15-20pt (15pt post, 15pt comment, 17pt top
-// bar, 20pt profile name). The Settings self-test badge uses
-// 16pt, the feed size, so it matches what the feed shows.
+// it too big and too low (root cause 12). The size is now the font
+// size minus 2pt, clamped 13-19pt (13pt post, 13pt comment, 15pt
+// top bar, 19pt profile name) — a touch smaller still, per the
+// user's 18:40 report (root cause 15). The Settings self-test badge
+// uses 16pt, close to the feed size, so it still matches what the
+// feed shows.
 static CGFloat FBPVerifiedBadgeSizeForFontSize(CGFloat fontSize) {
     if (fontSize <= 0) fontSize = 17.0;
-    CGFloat size = fontSize;
-    if (size < 15.0) size = 15.0;
-    if (size > 20.0) size = 20.0;
+    CGFloat size = fontSize - 2.0;
+    if (size < 13.0) size = 13.0;
+    if (size > 19.0) size = 19.0;
     return size;
 }
 
@@ -753,6 +813,40 @@ static UIView *FBPExistingBadgeForOccurrence(UIView *host, CGPoint pointInHost) 
     return nil;
 }
 
+/// YES when `badge` is the live, visible badge for `target` — not a
+/// stale one left on a host whose text is gone. The window-wide
+/// same-line dedupe keys only on the badge's window point, so when
+/// Facebook rebuilds a feed cell the old badge can survive on its old
+/// superview (still mounted in the key window at the same point)
+/// while the live header is a new view on a new superview: the dedupe
+/// then finds the stale badge and silently suppresses the live one,
+/// leaving the gap with no check (root cause 13). A badge is live
+/// only when it is shown, its window rect is on screen, and its host
+/// still displays this occurrence — a direct child matching the name,
+/// or the inline spacer. A genuinely duplicated live rendering (two
+/// parallel views at the same point, both still matching) still
+/// counts as live, so it still suppresses correctly and the header
+/// never shows two badges.
+static BOOL FBPBadgeIsLiveForTarget(UIView *badge, NSString *target) {
+    if (!badge || !target) return NO;
+    if (badge.hidden || badge.alpha <= 0.01) return NO;
+    UIView *host = badge.superview;
+    if (!host || host.hidden || host.alpha <= 0.01) return NO;
+    UIWindow *window = FBPVerifiedBadgeKeyWindow();
+    if (window) {
+        CGRect frameInWindow = [badge convertRect:badge.bounds toView:window];
+        if (!CGRectIntersectsRect(frameInWindow, window.bounds)) return NO;
+    }
+    for (UIView *child in host.subviews) {
+        if (child.tag == kFBPVerifiedBadgeTag) continue;
+        NSRange range;
+        NSString *text = nil;
+        if (FBPViewMatchesName(child, target, &range, &text)) return YES;
+    }
+    if (FBPHostHasInlineSpacer(host, target)) return YES;
+    return NO;
+}
+
 /// Attaches (or repositions) the badge on a UILabel at `point` (label
 /// coordinates), with the same-line dedupe: if a badge for this
 /// occurrence already exists at (approximately) the right place, leave
@@ -774,7 +868,15 @@ static void FBPAttachLabelBadge(UILabel *label, CGPoint point, CGFloat nameWidth
         CGPoint targetCentre = [label convertPoint:CGPointMake(point.x + size / 2.0,
                                                                point.y + size / 2.0)
                                            toView:nil];
-        if (fabs(centre.x - targetCentre.x) <= 6.0 && fabs(centre.y - targetCentre.y) <= 6.0) return;
+        BOOL wellPlaced = (fabs(centre.x - targetCentre.x) <= 6.0 &&
+                          fabs(centre.y - targetCentre.y) <= 6.0);
+        // Root cause 13: a well-placed badge only suppresses this
+        // attach when it is live. A stale badge on a rebuilt cell's
+        // old host is dropped so this label gets its own badge.
+        if (wellPlaced) {
+            NSString *liveTarget = FBPVerifiedBadgeTargetName();
+            if (liveTarget && FBPBadgeIsLiveForTarget(existing, liveTarget)) return;
+        }
         [existing removeFromSuperview];
     }
     if (FBPAttachBadgeAtPoint(label, point, size)) {
@@ -1738,7 +1840,13 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
         CGPoint targetCentre = [superview convertPoint:CGPointMake(badgePoint.x + size / 2.0,
                                                                    badgePoint.y + size / 2.0)
                                                toView:nil];
-        if (fabs(centre.x - targetCentre.x) <= 6.0 && fabs(centre.y - targetCentre.y) <= 6.0) return;
+        BOOL wellPlaced = (fabs(centre.x - targetCentre.x) <= 6.0 &&
+                          fabs(centre.y - targetCentre.y) <= 6.0);
+        // Root cause 13: a well-placed badge only suppresses this
+        // attach when it is live. A stale badge on a rebuilt cell's
+        // old host is dropped so this host gets its own badge instead
+        // of the live header keeping a bare gap.
+        if (wellPlaced && FBPBadgeIsLiveForTarget(existing, target)) return;
         [existing removeFromSuperview];
     }
     if (FBPAttachBadgeAtPoint(superview, badgePoint, size)) {
@@ -1999,6 +2107,39 @@ static void FBPRequestVerifiedBadgeScan(void) {
 %hook UICollectionViewCell
 
 - (void)layoutSubviews {
+    %orig;
+    FBPRequestVerifiedBadgeScan();
+}
+
+%end
+
+// The header text arrives asynchronously: the cell mounts and lays out
+// before the model sets the name, so every mount/layout/appear trigger
+// can fire before there is anything to badge — the first scan then
+// finds nothing, and nothing re-triggers until an incidental layout
+// or scroll ~4-5s later (root cause 14: the user reports post/comment
+// badges only appear after waiting 4-5s). Hook the rich-text setters
+// so a scan is requested the moment the text lands. The request is
+// debounced (0.3s) and the scan throttled (0.75s), so a burst of sets
+// costs one pass. The layer hook is best-effort: if Facebook sets the
+// string on the layer rather than the view, the view hook never fires.
+%hook FBRichTextComponentView
+
+- (void)setAttributedString:(NSAttributedString *)attributedString {
+    %orig;
+    FBPRequestVerifiedBadgeScan();
+}
+
+- (void)setAttributedText:(NSAttributedString *)attributedText {
+    %orig;
+    FBPRequestVerifiedBadgeScan();
+}
+
+%end
+
+%hook FBRichTextLayer
+
+- (void)setAttributedString:(NSAttributedString *)attributedString {
     %orig;
     FBPRequestVerifiedBadgeScan();
 }
