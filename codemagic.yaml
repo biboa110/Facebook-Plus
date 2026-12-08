@@ -1,0 +1,39 @@
+# Codemagic build for Facebook Plus (.deb only, no IPA injection)
+# Mirrors .github/workflows/build.yml: Theos + python3 build.py --no-ipa
+# produces packages/Facebook-Plus-v*-{rootless,rootfull,roothide}.deb
+# and packages/Facebook-Plus-v*-TrollFools.zip.
+#
+# How to use (one-time, on codemagic.io):
+#   1. Sign in with GitHub (account biboa110).
+#   2. Add application -> pick biboa110/Facebook-Plus.
+#   3. Branch: fake-verified-badge, workflow: facebook-plus-deb.
+#   4. Start new build. The .deb files appear under Artifacts.
+workflows:
+  facebook-plus-deb:
+    name: Facebook Plus (.deb)
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      xcode: latest
+      vars:
+        THEOS: $CM_BUILD_DIR/theos
+    scripts:
+      - name: Install Theos build dependencies
+        script: |
+          brew install ldid dpkg xz
+      - name: Set up Theos
+        script: |
+          git clone --quiet --recursive https://github.com/theos/theos.git "$THEOS"
+      - name: Build .deb packages (no IPA)
+        script: |
+          python3 build.py --no-ipa
+    artifacts:
+      - packages/Facebook-Plus-v*.deb
+      - packages/Facebook-Plus-v*.zip
+    publishing:
+      email:
+        recipients:
+          - $CM_COMMIT_AUTHOR_EMAIL
+        notify:
+          success: true
+          failure: true
