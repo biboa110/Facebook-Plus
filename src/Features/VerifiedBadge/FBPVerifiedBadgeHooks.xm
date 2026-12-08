@@ -7,54 +7,61 @@
 // sent to Facebook, no account state changes, and nobody on another device
 // sees it.
 //
-// Why the earlier approaches could not work (verified on-device 2026-12-08,
-// builds #2–#4, commits 40ed2d2, 7837834, 4c0b119 — Settings side proven
-// working, profile header still bare every time):
-// Facebook's feed and profile are ComponentKit surfaces. A ComponentKit
-// text component (CKTextComponent / Texture ASTextNode) draws its
-// attributed string straight into the hosting view's layer with CoreText.
-// There is NO UILabel holding the name, and — the point the #4 build
-// missed — there may be NO dedicated UIView for the name at all: the name
-// can exist only as a string inside a hosting view (its accessibilityLabel,
-// or an attributed string on a container), with the glyphs painted into
-// that host's layer. So:
-//   * hooking UILabel -setText:/-setAttributedText: can never fire, and
-//   * scanning for a view that exposes attributedText, or whose class name
-//     contains Text/Label/Component/Node, and whose string EQUALS the name,
-//     misses it too — the host's string is a longer summary ("Phung The
-//     Anh, ...") or the host has no text accessor at all, and the profile
-//     header is not a UICollectionViewCell, so the cell scan never ran
-//     for it. Attaching the badge as a subview OF the text view also fails
-//     when no such view exists.
+// What the on-device log of build #5 (commit 9fe21fb, exported 11:35
+// 08/12/26) proved, and what this version fixes:
+//   * The only badge fire in every build #5 launch was
+//     "verifiedBadge.attached" — the UILabel fast path — once per launch,
+//     ~8s after launch. "verifiedBadge.attached.superview" NEVER fired:
+//     the window scan never attached a badge at all.
+//   * The badge the user saw was only the navigation title ("Phung The
+//     Anh" alone at the top of the Following list). Profile main name,
+//     feed post header ("Phung The Anh đã cập nhật ảnh đại diện...") and
+//     comment header ("Phung The Anh · 1 ngày · Tác giả") never badged.
+//   * Root cause 1 — the "FBP" substring guard: both the scan's subtree
+//     skip and FBPViewIsInOwnSettings used containsString:@"FBP".
+//     Facebook's own classes FBProfile / FBPost / FBPage / FBPhoto all
+//     contain "FBP", so the scan pruned the whole profile/post/page
+//     subtree and the settings check excluded those screens entirely.
+//     Fixed with FBPClassIsTweakClass: tweak classes are "FBP" + an
+//     UPPERCASE word (FBPSettings), Facebook's are "FB" + "P..." with a
+//     lowercase 4th character (FBProfile).
+//   * Root cause 2 — exact-match UILabel fast path: feed/comment headers
+//     are labels whose text STARTS with the name but is longer, and the
+//     scan skipped UILabels entirely, so both paths missed them. Fixed:
+//     the fast path now uses the same contains-match and places the badge
+//     after the name prefix, and the scan runs the fast path on labels
+//     it visits.
+//   * Root cause 3 — dropped scans: the 0.75s throttle silently dropped
+//     requests (didMoveToWindow fires once per mount), and there was no
+//     trigger on navigation. Fixed: throttled passes re-arm once, and
+//     UIViewController -viewDidAppear: requests a scan.
+//   * Root cause 4 — the stale sweep deleted badges on hosts the pass
+//     never actually checked (cap / zero frame). Fixed: only hosts
+//     match-checked and failed on this pass are swept.
+//   * Diagnostics: FBPTraceFire fires once per call site per launch, so
+//     it cannot say which view got a badge. Attach and scan-summary
+//     lines now go through FBPDiag (class + frame only, never the text).
 //
-// This version therefore works differently, in three layers:
-//   1. The UILabel hooks are kept as a fast path for any real UILabel.
-//   2. A window-level scan walks the key window's hierarchy for ANY view
-//      (no class-name gate) whose displayed string — text, attributedText
-//      or accessibilityLabel — CONTAINS the stored name as a standalone
-//      name (word boundaries on both sides), and attaches the badge as a
-//      subview of that view's SUPERVIEW, positioned at the right edge of
-//      the name's text, vertically centred on the view's frame. That
-//      works even when the name is only painted into a hosting layer,
-//      because the hosting view's frame is where the text lives. When
-//      several nested views match, only the deepest (smallest) one gets a
-//      badge, so a cell and its inner text view do not double-badge.
-//   3. The scan is driven by UICollectionViewCell -layoutSubviews and by
-//      UIView -didMoveToWindow, debounced to one pass ~0.3s after the
-//      last trigger and throttled to one pass per 0.75s, so scrolling and
-//      ComponentKit re-mounts are picked up without the scan ever running
-//      inside layout or calling layout itself.
+// This version therefore works in three layers:
+//   1. The UILabel hooks (fast path, now contains-match).
+//   2. A window-level scan over the key window for ANY view whose
+//      displayed string — text, attributedText, attributedString,
+//      accessibilityLabel or accessibilityValue — CONTAINS the stored
+//      name as a standalone name, attaching the badge to that view's
+//      SUPERVIEW at the right edge of the name.
+//   3. Triggers: UICollectionViewCell -layoutSubviews, UIView
+//      -didMoveToWindow, and UIViewController -viewDidAppear:,
+//      debounced ~0.3s and throttled to one pass per 0.75s.
 //
 // Honest limitation: ComponentKit gives no public API for a text
 // component's exact glyph rect, so the badge position is computed from
 // the measured width of the name (and the text before it) in the view's
 // font. If a hosting view's frame is much wider than its text and the
-// text is centred (the profile header), the badge is placed as if the
-// text were centred; if that guess is wrong it can sit too far right.
-// The Settings self-test (see FBPSettingsController.m) shows the same
-// badge next to the stored name in UIKit: if that shows and the
-// feed/profile one does not, the tweak is loaded and the problem is
-// Facebook's rendering layer, not the toggle or the stored name.
+// text is centred (the profile header, whose name view is a
+// BKBloksFlexboxView x≈109 y=345 w=329 h=26, len 13 per the LEM profile
+// diagnostic in the user's log), the badge is placed as if the text
+// were centred; if that guess is wrong it can sit too far right or
+// overlap the end of the name.
 
 #import "FBPlus.h"
 #import "FBPPrefs.h"
@@ -66,6 +73,29 @@
 // Tag for the badge image view, found again with -viewWithTag: rather than
 // re-created, so repeated scans cannot stack duplicate badges.
 static const NSInteger kFBPVerifiedBadgeTag = 0xFB01;
+
+// Forward declaration: the contains-match helper is defined with the
+// window scan below, but the UILabel fast path above it needs it too.
+static BOOL FBPNameRangeInString(NSString *candidate, NSString *target,
+                                 NSRange *outRange);
+
+/// YES when `name` is one of the tweak's own classes. The tweak prefixes
+/// its classes "FBP" + an uppercase word (FBPSettings, FBPTable, ...),
+/// but Facebook's own classes also contain the substring "FBP" —
+/// FBProfile, FBPost, FBPage, FBPhoto all start with "FB" + "P...".
+/// A bare containsString:@"FBP" therefore treats every Facebook profile /
+/// post / page screen as the tweak's own settings UI and prunes its whole
+/// subtree from the scan — which is exactly why build #5 never badged the
+/// profile header, while the nav title (whose ancestors are FBTabBar /
+/// FBNavigationBar, no "FBP") did badge. The 4th character
+/// disambiguates: uppercase for the tweak (FBPSettings), lowercase for
+/// Facebook (FBProfile).
+static BOOL FBPClassIsTweakClass(NSString *name) {
+    if (name.length < 4) return NO;
+    if (![name hasPrefix:@"FBP"]) return NO;
+    return [[NSCharacterSet uppercaseLetterCharacterSet]
+            characterIsMember:[name characterAtIndex:3]];
+}
 
 // Associated-object keys are no longer needed: the scan throttle lives in
 // file statics (see FBPScanWindowForVerifiedBadge / FBPRequestVerifiedBadgeScan).
@@ -102,7 +132,7 @@ static NSString *FBPVerifiedBadgeLabelText(UILabel *label) {
 static BOOL FBPViewIsInOwnSettings(UIView *view) {
     UIViewController *vc = [view _viewControllerForAncestor];
     if (!vc) return NO;
-    return [NSStringFromClass([vc class]) containsString:@"FBP"];
+    return FBPClassIsTweakClass(NSStringFromClass([vc class]));
 }
 
 /// YES when this view lives inside an alert (the name prompt), which must
@@ -110,7 +140,7 @@ static BOOL FBPViewIsInOwnSettings(UIView *view) {
 static BOOL FBPViewIsInAlert(UIView *view) {
     UIViewController *vc = [view _viewControllerForAncestor];
     if (!vc) return NO;
-    return [NSStringFromClass([vc class]) containsString:@"Alert"];
+    return [NSStringFromClass([vc class]) containsString:@"UIAlert"];
 }
 
 static void FBPRemoveVerifiedBadgeFromView(UIView *view) {
@@ -156,7 +186,7 @@ static BOOL FBPAttachBadgeToView(UIView *host, CGFloat badgeX) {
 }
 
 static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
-    // Cheap checks first: the toggle, then the exact name match. Most labels
+    // Cheap checks first: the toggle, then the contains-match. Most labels
     // in the app fail one of these and cost nothing more.
     if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) {
         FBPRemoveVerifiedBadgeFromView(label);
@@ -168,7 +198,13 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
         return;
     }
     NSString *text = FBPVerifiedBadgeLabelText(label);
-    if (!text || text.length > 100 || ![text isEqualToString:targetName]) {
+    NSRange nameRange;
+    // Contains-match, not exact-match: a feed header reads "Phung The
+    // Anh đã cập nhật ảnh đại diện..." and a comment header "Phung The
+    // Anh · 1 ngày · Tác giả" — neither equals the name, so the old
+    // exact-match fast path rejected them, and the window scan skipped
+    // UILabels entirely, so both paths missed them at once.
+    if (!text || !FBPNameRangeInString(text, targetName, &nameRange)) {
         FBPRemoveVerifiedBadgeFromView(label);
         return;
     }
@@ -182,11 +218,12 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
     // (common for centred profile names) would otherwise be cut off.
     label.clipsToBounds = NO;
 
-    // Place the badge just right of the rendered text, vertically centred.
-    // The text does not always start at x=0: for centred text it starts at
-    // (labelWidth - textWidth) / 2, for right-aligned at
-    // labelWidth - textWidth. Measure with the attributed font when one is
-    // set, otherwise the label font.
+    // Place the badge just right of the NAME, not of the whole text:
+    // for a feed header the name is a prefix, so the badge goes after
+    // the name's width, vertically centred. The text does not always
+    // start at x=0: for centred text it starts at
+    // (labelWidth - totalWidth) / 2, for right-aligned at
+    // labelWidth - totalWidth.
     UIFont *font = label.font ?: [UIFont systemFontOfSize:17];
     if (label.attributedText.length) {
         UIFont *attrFont = [label.attributedText attribute:NSFontAttributeName
@@ -194,18 +231,26 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
                                             effectiveRange:NULL];
         if (attrFont) font = attrFont;
     }
-    CGFloat textWidth = [text sizeWithAttributes:@{ NSFontAttributeName : font }].width;
+    NSDictionary *attrs = @{ NSFontAttributeName : font };
+    CGFloat totalWidth = [text sizeWithAttributes:attrs].width;
+    NSString *prefix = [text substringToIndex:NSMaxRange(nameRange)];
+    CGFloat prefixWidth = [prefix sizeWithAttributes:attrs].width;
     CGFloat labelWidth = CGRectGetWidth(label.bounds);
     CGFloat originX = 0;
     if (label.textAlignment == NSTextAlignmentCenter) {
-        originX = (labelWidth - textWidth) / 2.0;
+        originX = (labelWidth - totalWidth) / 2.0;
         if (originX < 0) originX = 0;
     } else if (label.textAlignment == NSTextAlignmentRight) {
-        originX = labelWidth - textWidth;
+        originX = labelWidth - totalWidth;
         if (originX < 0) originX = 0;
     }
-    if (FBPAttachBadgeToView(label, originX + textWidth + 4.0)) {
+    CGFloat badgeX = originX + prefixWidth + 4.0;
+    if (FBPAttachBadgeToView(label, badgeX)) {
         FBPTraceFire("verifiedBadge.attached");
+        FBPDiag(@"verifiedBadge", @"attach label %@ frame=(%.0f,%.0f,%.0f,%.0f) badgeX=%.0f",
+                NSStringFromClass([label class]),
+                CGRectGetMinX(label.frame), CGRectGetMinY(label.frame),
+                CGRectGetWidth(label.frame), CGRectGetHeight(label.frame), badgeX);
     }
 }
 
@@ -226,6 +271,15 @@ static NSString *FBPViewDisplayText(UIView *view) {
             if (s.length) return s;
         }
     }
+    // ComponentKit/Bloks text views sometimes expose `attributedString`
+    // instead of `attributedText`.
+    if ([view respondsToSelector:@selector(attributedString)]) {
+        id str = [(id)view attributedString];
+        if ([str isKindOfClass:NSAttributedString.class]) {
+            NSString *s = ((NSAttributedString *)str).string;
+            if (s.length) return s;
+        }
+    }
     if ([view respondsToSelector:@selector(text)]) {
         id text = [(id)view text];
         if ([text isKindOfClass:NSString.class] && ((NSString *)text).length) {
@@ -234,6 +288,10 @@ static NSString *FBPViewDisplayText(UIView *view) {
     }
     NSString *label = view.accessibilityLabel;
     if (label.length) return label;
+    id value = view.accessibilityValue;
+    if ([value isKindOfClass:NSString.class] && ((NSString *)value).length) {
+        return (NSString *)value;
+    }
     return nil;
 }
 
@@ -312,6 +370,9 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target,
     (void)target; // the match was already verified by the caller
     UIView *superview = view.superview;
     if (!superview || superview.tag == kFBPVerifiedBadgeTag) return;
+    // If a label inside this view already got a badge from the fast path,
+    // do not add a second one on the superview next to it.
+    if ([view viewWithTag:kFBPVerifiedBadgeTag]) return;
     // A badge painted onto the view itself by an older build is stale now
     // that badges live on the superview; drop it so it cannot double up.
     FBPRemoveVerifiedBadgeFromView(view);
@@ -355,6 +416,10 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target,
     }
     if (FBPAttachBadgeAtPoint(superview, CGPointMake(badgeX, badgeY))) {
         FBPTraceFire("verifiedBadge.attached.superview");
+        FBPDiag(@"verifiedBadge", @"attach superview %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f)",
+                NSStringFromClass([superview class]), NSStringFromClass([view class]),
+                CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
+                CGRectGetWidth(view.frame), CGRectGetHeight(view.frame), badgeX, badgeY);
     }
 }
 
@@ -380,8 +445,23 @@ static UIWindow *FBPVerifiedBadgeKeyWindow(void) {
 /// UILabel (the fast path owns those).
 static void FBPScanWindowForVerifiedBadge(void) {
     static CFAbsoluteTime lastScan = 0;
+    static BOOL retryPending = NO;
     CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
-    if (now - lastScan < 0.75) return;
+    if (now - lastScan < 0.75) {
+        // Throttled — but a dropped request is a lost scan: a screen that
+        // mounted inside this window would never be re-scanned, because
+        // didMoveToWindow only fires once per mount. Re-arm once instead
+        // of dropping it.
+        if (!retryPending) {
+            retryPending = YES;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                retryPending = NO;
+                FBPScanWindowForVerifiedBadge();
+            });
+        }
+        return;
+    }
     lastScan = now;
 
     UIWindow *window = FBPVerifiedBadgeKeyWindow();
@@ -400,39 +480,50 @@ static void FBPScanWindowForVerifiedBadge(void) {
     while (stack.count) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
-        if (++visited > 1500) break;
+        if (++visited > 4000) break;
         if (view.tag == kFBPVerifiedBadgeTag) continue; // never scan a badge
         // The tweak's own settings UI: the self-test badge lives here and
         // the rows show the stored name — never scan or sweep this subtree.
-        if ([NSStringFromClass([view class]) containsString:@"FBP"]) continue;
+        // NOTE: this must be the tweak-class check, NOT containsString:@"FBP":
+        // Facebook's FBProfile/FBPost/FBPage views all contain "FBP" and
+        // the old check pruned their entire subtrees from the scan.
+        if (FBPClassIsTweakClass(NSStringFromClass([view class]))) continue;
         if (!view.window) continue;
-
-        // Record badge hosts for the stale sweep (not UILabels: the fast
-        // path owns badges inside labels).
-        if (![view isKindOfClass:UILabel.class]) {
-            for (UIView *sub in view.subviews) {
-                if (sub.tag == kFBPVerifiedBadgeTag) { [badgeHosts addObject:view]; break; }
-            }
-        }
 
         if (!target) {
             // Cleanup-only pass: no matching, just sweep stale badges below.
             // (Still descend into subviews.)
+            for (UIView *sub in view.subviews) {
+                if (sub.tag == kFBPVerifiedBadgeTag) { [badgeHosts addObject:view]; break; }
+            }
         } else if (CGRectGetWidth(view.frame) <= 0 || CGRectGetHeight(view.frame) <= 0) {
             // Not laid out yet; its didMoveToWindow / cell layout will
             // trigger a later pass. Still descend: children may be laid out.
-        } else if (![view isKindOfClass:UILabel.class]) {
-            // UILabels are owned by the fast path; every other view is a
-            // scan candidate, whatever its class name.
+        } else if ([view isKindOfClass:UILabel.class]) {
+            // UILabels are owned by the fast path, but the scan is the
+            // second chance for labels whose text was set before the
+            // toggle went on or whose layout never re-fired: run it here.
+            FBPApplyVerifiedBadgeToLabel((UILabel *)view);
+        } else {
+            // Every other view is a scan candidate, whatever its class name.
             NSRange range;
             NSString *text = nil;
             if (FBPViewMatchesName(view, target, &range, &text)) {
                 if (FBPViewIsInOwnSettings(view) || FBPViewIsInAlert(view)) {
                     // Never badge inside settings or the name prompt.
-                } else if (matches.count < 20) {
+                } else if (matches.count < 40) {
                     [matches addObject:view];
                     [matchRanges addObject:[NSValue valueWithRange:range]];
                     [matchTexts addObject:text];
+                }
+            } else {
+                // Match-checked and failed, and it currently carries a
+                // badge: a stale-badge candidate. Only views actually
+                // checked on this pass are swept — a host the pass never
+                // reached (cap, zero frame) keeps its badge instead of
+                // having it deleted by a pass that never saw it.
+                for (UIView *sub in view.subviews) {
+                    if (sub.tag == kFBPVerifiedBadgeTag) { [badgeHosts addObject:view]; break; }
                 }
             }
         }
@@ -465,8 +556,27 @@ static void FBPScanWindowForVerifiedBadge(void) {
     }
 
     // Stale sweep: drop badges whose host is not wanted by any kept match.
+    // Only hosts actually match-checked on this pass are in badgeHosts now,
+    // so a host the pass never reached keeps its badge.
     for (UIView *host in badgeHosts) {
         if (![wantedHosts containsObject:host]) FBPRemoveVerifiedBadgeFromView(host);
+    }
+
+    // Diagnostics: what this pass actually saw. The attach lines above say
+    // which view got a badge; this line says whether the scan ran and
+    // matched at all — the two facts build #5's log could not distinguish
+    // (its only marker, FBPTraceFire, fires once per call site per launch).
+    // Zero-match passes are logged at most once per 30s so scrolling does
+    // not flood the log. No text content is ever logged, only counts.
+    if (kept.count > 0) {
+        FBPDiag(@"verifiedBadge", @"scan visited=%ld matches=%lu kept=%lu",
+                (long)visited, (unsigned long)matches.count, (unsigned long)kept.count);
+    } else if (target) {
+        static CFAbsoluteTime lastZeroLog = 0;
+        if (now - lastZeroLog > 30.0) {
+            lastZeroLog = now;
+            FBPDiag(@"verifiedBadge", @"scan visited=%ld matches=0", (long)visited);
+        }
     }
 }
 
@@ -527,6 +637,20 @@ static void FBPRequestVerifiedBadgeScan(void) {
     %orig;
     if (!self.window) return;
     if (self.tag == kFBPVerifiedBadgeTag) return; // our own badge: ignore
+    FBPRequestVerifiedBadgeScan();
+}
+
+%end
+
+// Navigating to a screen (profile, feed post, comments) mounts its views;
+// a scan right after it appears catches text that was not set when the
+// views first moved to a window, and re-scans after a screen that the
+// throttle dropped. The scan itself is debounced, so this costs one flag
+// check per appearance.
+%hook UIViewController
+
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
     FBPRequestVerifiedBadgeScan();
 }
 
