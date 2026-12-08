@@ -171,7 +171,16 @@ static NSString *FBPVerifiedBadgeTargetName(void) {
 /// nil/empty and checking it alone never matches. Prefer the attributed
 /// string when present, otherwise fall back to plain text.
 static NSString *FBPVerifiedBadgeLabelText(UILabel *label) {
-    NSString *attributed = label.attributedText.string;
+    // NOTE: `attributedText` is not visible on UILabel in the Theos
+    // headers, so a direct `label.attributedText` access fails to
+    // compile under -Werror (-Wobjc-method-access). Go through id,
+    // guarded by respondsToSelector, as the rest of this file does.
+    NSAttributedString *attr = nil;
+    if ([label respondsToSelector:@selector(attributedText)]) {
+        id v = [(id)label attributedText];
+        if ([v isKindOfClass:NSAttributedString.class]) attr = v;
+    }
+    NSString *attributed = attr.string;
     if (attributed.length) return attributed;
     return label.text;
 }
@@ -415,8 +424,16 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
     // (common for centred profile names) would otherwise be cut off.
     label.clipsToBounds = NO;
 
-    NSAttributedString *attr = label.attributedText.length
-        ? label.attributedText
+    // Same -Werror note as FBPVerifiedBadgeLabelText above: the
+    // label's attributed string must be read through id, never as a
+    // direct `label.attributedText` access on the typed receiver.
+    NSAttributedString *labelAttr = nil;
+    if ([label respondsToSelector:@selector(attributedText)]) {
+        id v = [(id)label attributedText];
+        if ([v isKindOfClass:NSAttributedString.class]) labelAttr = v;
+    }
+    NSAttributedString *attr = labelAttr.length
+        ? labelAttr
         : [[NSAttributedString alloc] initWithString:text
                                           attributes:@{ NSFontAttributeName :
                                                             (label.font ?: [UIFont systemFontOfSize:17]) }];
