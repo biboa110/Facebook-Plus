@@ -323,6 +323,32 @@
 //     still centred on the name's cap height (root cause 12) so it
 //     sits level with the name; the inline spacer auto-sizes from
 //     the new size (badge + 4pt each side), so the gap stays clear.
+//   * Root cause 16 — the profile main-name badge sits ~2pt too low
+//     (user report 21:59 08/12/26: "cho dịch lên 1 tí giống cái
+//     Phung The Anh trên đầu"). In the screenshot the top-bar badge
+//     sits level with its name, but the profile badge's centre reads
+//     below the cap height, hanging toward the baseline. The profile
+//     is the only surface laid out as a centred paragraph in its
+//     superview (Bloks/flexbox container, badge=(251,6) size=19 in
+//     the build #18 log), so the cap-height centre is lifted by 2pt
+//     ONLY on that centred-container path; post/comment and top-bar
+//     badges keep their cap-height centre unchanged.
+//   * Root cause 17 — the badge still pops in 1-3s after the page
+//     opens (user report 22:00 08/12/26: "load trang mất tầm 1 3s
+//     nó mới hiện", wants it level with the name and FIXED there
+//     from the first frame). Build #20's scan-on-text-set cut the
+//     old 4-5s delay, but the setter hook only REQUESTED a scan:
+//     0.3s debounce + up to 0.75s throttle (+0.8s re-arm when
+//     throttled) + a full window walk before the badge attached —
+//     up to ~2s after the text landed, on top of the text itself
+//     arriving asynchronously from Facebook's model. Fixed: the
+//     rich-text setters now attach DIRECTLY to the view whose text
+//     just landed (the fast-path pattern the UILabel hooks already
+//     use), so the badge is there in the same runloop as the text;
+//     the debounced scan stays as a backstop for views whose frame
+//     was not final yet. The remaining delay is only Facebook's own
+//     async text arrival, which no tweak can speed up: the badge
+//     cannot appear before the name text exists.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -343,7 +369,10 @@
 //      -setAttributedText:, FBRichTextLayer -setAttributedString: —
 //      root cause 14: the text arrives after the cell mounts, so a
 //      scan must also fire when the text lands), debounced ~0.3s and
-//      throttled to one pass per 0.75s.
+//      throttled to one pass per 0.75s. Root cause 17: the setters
+//      ALSO attach directly to the view whose text just landed, so
+//      the badge appears in the same runloop as the text instead of
+//      waiting for the debounced scan pass.
 //
 // Honest limitation: where the badge cannot go inline, it is an
 // OVERLAY — drawn on top of the text, it does not push the following
@@ -1711,6 +1740,10 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     // paragraph starts at the container's own left edge.
     CGFloat layoutWidth;
     CGPoint origin;
+    // The profile main name is the only surface laid out as a centred
+    // paragraph in its superview (root cause 16): track it so the
+    // 2pt lift below touches that path only.
+    BOOL isCentredContainerLayout = NO;
     if (source.ownerIsTextView) {
         layoutWidth = CGRectGetWidth(source.owner.bounds);
         origin = [superview convertPoint:CGPointZero fromView:source.owner];
@@ -1729,6 +1762,7 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     } else if (alignment == NSTextAlignmentCenter) {
         layoutWidth = CGRectGetWidth(superview.bounds);
         origin = CGPointMake(0, [superview convertPoint:CGPointZero fromView:source.owner].y);
+        isCentredContainerLayout = YES;
     } else {
         layoutWidth = CGRectGetWidth(source.owner.bounds);
         origin = [superview convertPoint:CGPointZero fromView:source.owner];
@@ -1758,6 +1792,11 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     // placement is clamped, not any negative y — clamping to 0 is
     // what pushed the badge down.
     CGFloat badgeY = origin.y + capMidY - size / 2.0;
+    // Root cause 16: the profile main-name badge reads ~2pt too low
+    // against its name while the top-bar badge sits level. Lift the
+    // centred-container (profile) path by 2pt only; post/comment and
+    // top-bar badges keep their cap-height centre.
+    if (isCentredContainerLayout) badgeY -= 2.0;
     if (badgeY < -6.0) badgeY = -6.0;
     // Inline first for mixed strings (a name followed by more text):
     // the badge goes INTO the string, so the following text reflows
@@ -2080,6 +2119,31 @@ static void FBPRequestVerifiedBadgeScan(void) {
     });
 }
 
+/// Immediate attach for a view whose text just landed (root cause 17).
+/// The debounced scan + 0.75s throttle meant the badge only appeared
+/// ~1-3s after the page opened. Attaching directly to the view that
+/// just got its text skips both waits, so the badge is there in the
+/// same runloop as the text — level with the name from the first
+/// frame, not popping in later. Safe to call from a setter, mirroring
+/// the UILabel fast path: FBPAttachBadgeForMatch bails when there is
+/// no match or the geometry is implausible (a zero frame before
+/// layout), the dedupe/liveness check prevents a second badge, and
+/// the debounced scan remains as a backstop. The re-entrancy guard
+/// matters because the inline insert sets the holder's string, which
+/// re-enters this view's setter hook; the nested call is skipped and
+/// the outer attach finishes first.
+static void FBPAttachBadgeForViewIfMatch(UIView *view) {
+    static BOOL attaching = NO;
+    if (attaching) return;
+    if (!view || !view.window) return; // not on screen yet; mounting triggers the scan
+    if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) return;
+    NSString *target = FBPVerifiedBadgeTargetName();
+    if (!target) return;
+    attaching = YES;
+    FBPAttachBadgeForMatch(view, target);
+    attaching = NO;
+}
+
 %group FBPVerifiedBadge
 
 %hook UILabel
@@ -2123,15 +2187,23 @@ static void FBPRequestVerifiedBadgeScan(void) {
 // debounced (0.3s) and the scan throttled (0.75s), so a burst of sets
 // costs one pass. The layer hook is best-effort: if Facebook sets the
 // string on the layer rather than the view, the view hook never fires.
+// Root cause 17: requesting a scan was still not fast enough — the
+// debounce + throttle + window walk left the badge popping in 1-3s
+// after the page opened. The setters now ALSO attach directly to the
+// view whose text just landed (FBPAttachBadgeForViewIfMatch), so the
+// badge is there in the same runloop as the text; the scan request
+// stays as a backstop for views whose frame was not final yet.
 %hook FBRichTextComponentView
 
 - (void)setAttributedString:(NSAttributedString *)attributedString {
     %orig;
+    FBPAttachBadgeForViewIfMatch(self);
     FBPRequestVerifiedBadgeScan();
 }
 
 - (void)setAttributedText:(NSAttributedString *)attributedText {
     %orig;
+    FBPAttachBadgeForViewIfMatch(self);
     FBPRequestVerifiedBadgeScan();
 }
 
@@ -2141,6 +2213,12 @@ static void FBPRequestVerifiedBadgeScan(void) {
 
 - (void)setAttributedString:(NSAttributedString *)attributedString {
     %orig;
+    // Best-effort immediate attach: a view-backed layer's delegate is
+    // its view (the profile name's Bloks text paints through a layer).
+    // When the delegate is not a view, the debounced scan below is the
+    // backstop.
+    id delegate = self.delegate;
+    if ([delegate isKindOfClass:UIView.class]) FBPAttachBadgeForViewIfMatch((UIView *)delegate);
     FBPRequestVerifiedBadgeScan();
 }
 
