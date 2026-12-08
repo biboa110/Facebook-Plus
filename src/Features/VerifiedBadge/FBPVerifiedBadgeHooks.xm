@@ -185,7 +185,7 @@
 //     single-line header (a comment header is one 19pt line in a
 //     197pt view: widening the view first keeps it on one line
 //     instead of clipping "Tác giả").
-  * Diagnostics: FBPTraceFire fires once per call site per launch, so
+//   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
 //     Attach lines now also carry the measured name width, the font
