@@ -81,6 +81,29 @@
 //     never created on the same line as an existing one — if the
 //     existing one is misplaced, it is removed and the correct one
 //     takes its place.
+//   * Root cause 7 — badge size and two remaining position errors
+//     (build #10, screenshots 13:21-13:22 08/12/26): the profile
+//     main name is now correct — one badge, right after the name —
+//     but (a) the badge is a bit small: it was a fixed 16x16
+//     whatever the name font; (b) the post header badge still sits
+//     ON the end of "Anh", a few points too far left; (c) the
+//     comment badge sits at the start of the URL line, not after
+//     the name on the first line. Causes: (a) fixed size; (b) the
+//     geometry's endX came from the glyphs' INK rect (or the next
+//     glyph's location) — the ink right edge of the last glyph is
+//     a few points short of the name's true advance end; (c) the
+//     fallback path centred the badge on the WHOLE multi-line
+//     label, which lands between lines / on the second line, and
+//     the geometry returned the ink rect's midY instead of the
+//     line fragment's used-rect midY. Fixed: the badge side now
+//     scales with the name font (20pt at 17pt, 24pt at 24pt,
+//     clamped 20-24); endX is the max of the next-glyph location
+//     and startX + the name's measured advance width (same
+//     per-run fonts); lineMidY comes from the name line's used
+//     rect; the fallback path centres on the first line's height
+//     and measures the name with its own fonts; and the dedupe
+//     now compares badge CENTRES (it used to compare a centre
+//     with a top-left point, so it almost never matched).
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -158,6 +181,21 @@ static UIColor *FBPVerifiedBadgeBlue(void) {
                            alpha:1.0];
 }
 
+// Badge side for a name rendered in `fontSize`: the check should
+// read at the same scale as the name, not a fixed 16pt — at 17pt
+// feed text 16pt looked small next to the name, and at the 24pt
+// profile name it looked smaller still. ~1.2x the font, clamped
+// to 20-24pt (20pt at 17pt feed/comment text, 24pt at the 24pt
+// profile name). The Settings self-test badge uses the same rule
+// (20pt, the feed size) so it matches what the feed shows.
+static CGFloat FBPVerifiedBadgeSizeForFontSize(CGFloat fontSize) {
+    if (fontSize <= 0) fontSize = 17.0;
+    CGFloat size = fontSize * 1.2;
+    if (size < 20.0) size = 20.0;
+    if (size > 24.0) size = 24.0;
+    return size;
+}
+
 /// The stored display name, trimmed, or nil when nothing is entered.
 static NSString *FBPVerifiedBadgeTargetName(void) {
     NSString *name = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedName];
@@ -212,13 +250,12 @@ static void FBPRemoveVerifiedBadgeFromView(UIView *view) {
     }
 }
 
-/// Creates the 16x16 blue check on `host` at `point` (host coordinates),
-/// or repositions the existing one and brings it to the front. Returns YES
-/// only when a badge was newly created, so callers fire their trace
-/// exactly once per badge.
-static BOOL FBPAttachBadgeAtPoint(UIView *host, CGPoint point) {
-    CGFloat badgeSize = 16.0;
-
+/// Creates the blue check on `host` at `point` (host coordinates,
+/// the badge's TOP-LEFT corner), sized `size` on a side, or
+/// repositions the existing one and brings it to the front. Returns
+/// YES only when a badge was newly created, so callers fire their
+/// trace exactly once per badge.
+static BOOL FBPAttachBadgeAtPoint(UIView *host, CGPoint point, CGFloat size) {
     UIImage *image = [UIImage systemImageNamed:@"checkmark.seal.fill"];
     if (!image) return NO;
 
@@ -233,14 +270,14 @@ static BOOL FBPAttachBadgeAtPoint(UIView *host, CGPoint point) {
         }
     }
     if (badge) {
-        badge.frame = CGRectMake(point.x, point.y, badgeSize, badgeSize);
+        badge.frame = CGRectMake(point.x, point.y, size, size);
         [host bringSubviewToFront:badge];
         return NO;
     }
 
     badge = [[UIImageView alloc] initWithImage:image];
     badge.tag = kFBPVerifiedBadgeTag;
-    badge.frame = CGRectMake(point.x, point.y, badgeSize, badgeSize);
+    badge.frame = CGRectMake(point.x, point.y, size, size);
     badge.contentMode = UIViewContentModeScaleAspectFit;
     badge.tintColor = FBPVerifiedBadgeBlue();
     badge.userInteractionEnabled = NO;
@@ -263,6 +300,23 @@ static NSTextAlignment FBPAlignmentInAttributedString(NSAttributedString *attr, 
                                       atIndex:loc
                                effectiveRange:NULL];
     return style ? style.alignment : fallback;
+}
+
+/// The ADVANCE width of the name substring of `attr` (its per-run
+/// fonts), i.e. where the next character after the name starts. This
+/// is the true right edge of the name: the glyphs' ink rect ends a
+/// few points short of it (the last glyph's ink does not fill its
+/// whole advance), which is what put the post-header badge ON the
+/// end of "Anh". Measured with the same fonts the string renders
+/// in, never a single font for the whole string.
+static CGFloat FBPNameAdvanceWidth(NSAttributedString *attr, NSRange nameRange) {
+    if (!attr.length || nameRange.location == NSNotFound ||
+        NSMaxRange(nameRange) > attr.length) return 0;
+    NSAttributedString *nameAttr = [attr attributedSubstringFromRange:nameRange];
+    CGSize size = [nameAttr boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+                                          options:NSStringDrawingUsesLineFragmentOrigin
+                                          context:nil].size;
+    return ceil(size.width);
 }
 
 /// Lays `attr` out in a container `layoutWidth` wide with `alignment`
@@ -303,6 +357,13 @@ static BOOL FBPNameGeometryInAttributedString(NSAttributedString *attr, NSRange 
     CGRect glyphRect = [manager boundingRectForGlyphRange:glyphRange inTextContainer:container];
     // The x just past the name's advance: the next glyph's origin when
     // it starts on the same line fragment, else the ink rect's right edge.
+    // Either can fall short of the true advance end (ink does not fill
+    // the last glyph's advance; the next glyph may be a space whose
+    // location is the advance end, or may not exist), so take the max
+    // with the name's measured advance width from its first glyph's x.
+    // The max can overshoot by at most a following space (~4pt), which
+    // still reads as "just after the name" — the shortfall is what
+    // overlapped "Anh" and must never happen.
     CGFloat endX = CGRectGetMaxX(glyphRect);
     NSUInteger nextGlyph = NSMaxRange(glyphRange);
     if (nextGlyph < manager.numberOfGlyphs) {
@@ -312,9 +373,21 @@ static BOOL FBPNameGeometryInAttributedString(NSAttributedString *attr, NSRange 
             endX = [manager locationForGlyphAtIndex:nextGlyph].x;
         }
     }
+    CGFloat advanceEndX = CGRectGetMinX(glyphRect) + FBPNameAdvanceWidth(attr, nameRange);
+    if (advanceEndX > endX) endX = advanceEndX;
     if (outStartX) *outStartX = CGRectGetMinX(glyphRect);
     if (outEndX) *outEndX = endX;
-    if (outLineMidY) *outLineMidY = CGRectGetMidY(glyphRect);
+    // The line's centre comes from the line fragment's USED rect, not
+    // the glyphs' ink rect: the ink rect's midY is the middle of the
+    // name's ink, which skews when the line's glyphs have uneven
+    // ink bounds, and the old code's whole-view centring is what
+    // dropped the comment badge onto the URL line. The used rect is
+    // the line the name actually sits on, in container coordinates.
+    if (outLineMidY) {
+        CGRect usedRect = [manager lineFragmentUsedRectForGlyphAtIndex:glyphRange.location
+                                                        effectiveRange:NULL];
+        *outLineMidY = CGRectGetMidY(usedRect);
+    }
     return YES;
 }
 
@@ -372,22 +445,30 @@ static UIView *FBPExistingBadgeForOccurrence(UIView *host, CGPoint pointInHost) 
 /// one — so the result no longer depends on whether the fast path or
 /// the scan ran first.
 static void FBPAttachLabelBadge(UILabel *label, CGPoint point, CGFloat nameWidth, CGFloat fontSize) {
+    CGFloat size = FBPVerifiedBadgeSizeForFontSize(fontSize);
     UIView *existing = FBPExistingBadgeForOccurrence(label, point);
     if (existing) {
         CGPoint centre = [existing convertPoint:CGPointMake(CGRectGetMidX(existing.bounds),
                                                             CGRectGetMidY(existing.bounds))
                                                 toView:nil];
-        CGPoint target = [label convertPoint:point toView:nil];
-        if (fabs(centre.x - target.x) <= 6.0 && fabs(centre.y - target.y) <= 6.0) return;
+        // Compare CENTRES, not a centre with the badge's top-left
+        // point: the old code compared the existing badge's centre
+        // against `point` (top-left), which is always ~size/2 away,
+        // so it almost never matched and the badge was torn down
+        // and re-attached on every pass instead of being left alone.
+        CGPoint targetCentre = [label convertPoint:CGPointMake(point.x + size / 2.0,
+                                                               point.y + size / 2.0)
+                                           toView:nil];
+        if (fabs(centre.x - targetCentre.x) <= 6.0 && fabs(centre.y - targetCentre.y) <= 6.0) return;
         [existing removeFromSuperview];
     }
-    if (FBPAttachBadgeAtPoint(label, point)) {
+    if (FBPAttachBadgeAtPoint(label, point, size)) {
         FBPTraceFire("verifiedBadge.attached");
-        FBPDiag(@"verifiedBadge", @"attach label %@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) nameW=%.0f font=%.0f",
+        FBPDiag(@"verifiedBadge", @"attach label %@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) size=%.0f nameW=%.0f font=%.0f",
                 NSStringFromClass([label class]),
                 CGRectGetMinX(label.frame), CGRectGetMinY(label.frame),
                 CGRectGetWidth(label.frame), CGRectGetHeight(label.frame),
-                point.x, point.y, nameWidth, fontSize);
+                point.x, point.y, size, nameWidth, fontSize);
     }
 }
 
@@ -446,30 +527,43 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
         // The badge goes right after the name's glyphs, on the name's
         // own line — not at the end of the whole text, and not centred
         // on the whole (multi-line) label, which is what dropped the
-        // comment badge onto the URL line.
-        CGFloat badgeY = lineMidY - 8.0;
-        if (badgeY < 0) badgeY = 0;
+        // comment badge onto the URL line. Its centre sits on the
+        // name line's centre, sized to the name's font.
         UIFont *nameFont = [attr attribute:NSFontAttributeName
                                    atIndex:nameRange.location
                             effectiveRange:NULL];
+        CGFloat size = FBPVerifiedBadgeSizeForFontSize(nameFont ? nameFont.pointSize : 0);
+        CGFloat badgeY = lineMidY - size / 2.0;
+        if (badgeY < 0) badgeY = 0;
         FBPAttachLabelBadge(label, CGPointMake(endX + 4.0, badgeY),
                             endX - startX, nameFont ? nameFont.pointSize : 0);
         return;
     }
     // Fallback for a label that has no laid-out width yet (text set
-    // before first layout): measure just the name prefix, with the
-    // font AT THE NAME RANGE — not the font at index 0, which can be
-    // a different size — and centre on the label as a last resort.
+    // before first layout): measure the name with its own per-run
+    // fonts — not one font for the whole prefix — and centre the
+    // badge on the FIRST line's height, not on the whole label:
+    // centring on a two-line label's height is what put the comment
+    // badge on the URL line. If the label has no height yet either,
+    // the next layout pass retries with the geometry path above.
     UIFont *font = [attr attribute:NSFontAttributeName
                            atIndex:nameRange.location
                     effectiveRange:NULL]
         ?: (label.font ?: [UIFont systemFontOfSize:17]);
-    NSString *prefix = [text substringToIndex:NSMaxRange(nameRange)];
-    CGFloat prefixWidth = [prefix sizeWithAttributes:@{ NSFontAttributeName : font }].width;
-    CGFloat badgeY = (CGRectGetHeight(label.bounds) - 16.0) / 2.0;
+    CGFloat size = FBPVerifiedBadgeSizeForFontSize(font.pointSize);
+    CGFloat nameW = FBPNameAdvanceWidth(attr, nameRange);
+    CGFloat beforeW = 0;
+    if (nameRange.location > 0) {
+        NSAttributedString *beforeAttr = [attr attributedSubstringFromRange:
+            NSMakeRange(0, nameRange.location)];
+        beforeW = ceil([beforeAttr boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+                                                 options:NSStringDrawingUsesLineFragmentOrigin
+                                                 context:nil].size.width);
+    }
+    CGFloat badgeY = (font.lineHeight - size) / 2.0;
     if (badgeY < 0) badgeY = 0;
-    FBPAttachLabelBadge(label, CGPointMake(prefixWidth + 4.0, badgeY),
-                        prefixWidth, font.pointSize);
+    FBPAttachLabelBadge(label, CGPointMake(beforeW + nameW + 4.0, badgeY),
+                        nameW, font.pointSize);
 }
 
 #pragma mark - Window-level scan (ComponentKit hosting views)
@@ -743,8 +837,9 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     CGFloat startX = 0, endX = 0, lineMidY = 0;
     if (!FBPNameGeometryInAttributedString(source.attr, source.nameRange, layoutWidth, alignment,
                                            &startX, &endX, &lineMidY)) return;
+    CGFloat size = FBPVerifiedBadgeSizeForFontSize(source.fontSize);
     CGFloat badgeX = origin.x + endX + 4.0;
-    CGFloat badgeY = origin.y + lineMidY - 8.0;
+    CGFloat badgeY = origin.y + lineMidY - size / 2.0;
     if (badgeY < 0) badgeY = 0;
 
     // The badge must not be clipped by its host, but a scroll/collection
@@ -765,17 +860,22 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
         CGPoint centre = [existing convertPoint:CGPointMake(CGRectGetMidX(existing.bounds),
                                                             CGRectGetMidY(existing.bounds))
                                                 toView:nil];
-        CGPoint targetPoint = [superview convertPoint:badgePoint toView:nil];
-        if (fabs(centre.x - targetPoint.x) <= 6.0 && fabs(centre.y - targetPoint.y) <= 6.0) return;
+        // Compare CENTRES (see FBPAttachLabelBadge): the old code
+        // compared the existing badge's centre with the new badge's
+        // top-left point, which is always ~size/2 away.
+        CGPoint targetCentre = [superview convertPoint:CGPointMake(badgePoint.x + size / 2.0,
+                                                                   badgePoint.y + size / 2.0)
+                                               toView:nil];
+        if (fabs(centre.x - targetCentre.x) <= 6.0 && fabs(centre.y - targetCentre.y) <= 6.0) return;
         [existing removeFromSuperview];
     }
-    if (FBPAttachBadgeAtPoint(superview, badgePoint)) {
+    if (FBPAttachBadgeAtPoint(superview, badgePoint, size)) {
         FBPTraceFire("verifiedBadge.attached.superview");
-        FBPDiag(@"verifiedBadge", @"attach superview %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) nameW=%.0f font=%.0f layoutW=%.0f",
+        FBPDiag(@"verifiedBadge", @"attach superview %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) size=%.0f nameW=%.0f font=%.0f layoutW=%.0f",
                 NSStringFromClass([superview class]), NSStringFromClass([view class]),
                 CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
                 CGRectGetWidth(view.frame), CGRectGetHeight(view.frame),
-                badgeX, badgeY, endX - startX, source.fontSize, layoutWidth);
+                badgeX, badgeY, size, endX - startX, source.fontSize, layoutWidth);
     }
 }
 
