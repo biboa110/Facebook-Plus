@@ -185,6 +185,26 @@
 //     single-line header (a comment header is one 19pt line in a
 //     197pt view: widening the view first keeps it on one line
 //     instead of clipping "Tác giả").
+//   * Root cause 10 — the inline attachment is INVISIBLE. The insert
+//     reserves the space (build #14 log exported 15:26 08/12/26:
+//     "attach inline" for the post header AND the comment; screenshots
+//     15:26-15:28 show "Phung The Anh [gap] đã cập nhật..." and
+//     "Phung The Anh [gap] · 1 ngày · Tác giả" with the following text
+//     pushed right but NO blue check in the gap, on BOTH surfaces).
+//     Facebook's rich text views paint with CoreText (FBRichTextLayer
+//     / CTFramesetter), which lays out the attachment run and reserves
+//     its advance but never paints an NSTextAttachment image the way
+//     UIKit TextKit does — the attachment's image is simply never
+//     drawn. Fixed: the inline insert is kept as a SPACER (it is what
+//     pushes the following text right), and the visible badge is
+//     drawn as an overlay UIImageView exactly in its gap: right after
+//     the name's end plus the non-breaking space the insert placed
+//     there, on the name's own line. Same badge image, size and
+//     window-wide dedupe as the plain overlay, so one occurrence
+//     never shows two badges; the toggle-off cleanup sweep removes
+//     this overlay too, because its host is no longer wanted by any
+//     kept match. The attach log now says "inline+overlay" for this
+//     route and "superview" for the plain overlay.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -208,12 +228,15 @@
 // text aside the way a real inline badge does. Since root cause 9,
 // "mixed" strings (a name followed by more text: post and comment
 // headers) get the badge inline as a text attachment, so the
-// following text reflows to its right; the overlay now only covers
-// the next word when no settable attributed string is found for that
-// view, or when the inline string would wrap a single-line header
-// that cannot be widened. An exact string (top bar, profile name)
-// keeps the overlay, which is already correct there because nothing
-// follows the name on the line. The position itself is computed from
+// following text reflows to its right; since root cause 10, that
+// attachment is only a SPACER (CoreText never paints it), and the
+// visible check is an overlay drawn in the spacer's gap, so the
+// following text is neither covered nor left with an empty hole.
+// The overlay only covers the next word when no settable attributed
+// string is found for that view, or when the inline string would wrap
+// a single-line header that cannot be widened. An exact string (top
+// bar, profile name) keeps the overlay, which is already correct
+// there because nothing follows the name on the line. The position itself is computed from
 // the name's glyph rect in the attributed string's own layout: exact
 // for UILabels and for text views/layers that expose their
 // attributed string (including CoreText fonts). For a container that
@@ -1305,6 +1328,10 @@ static NSAttributedString *FBPInlineHolderGetString(FBPInlineHolder *holder) {
 /// falls back to the overlay. `layoutWidth` is the text's layout
 /// container width from the overlay geometry (the layer's frame, or
 /// the owner's bounds).
+/// NOTE (root cause 10): the attachment is only a SPACER — CoreText
+/// never paints its image, so the gap it reserves stays empty. The
+/// caller draws the visible badge as an overlay in that gap, at the
+/// name's end plus the non-breaking space's width.
 static BOOL FBPInlineBadgeForMatch(UIView *view, NSString *target, FBPNameSource *source,
                                    CGFloat layoutWidth) {
     FBPInlineHolder holder;
@@ -1485,15 +1512,42 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     if (badgeY < 0) badgeY = 0;
     // Inline first for mixed strings (a name followed by more text):
     // the badge goes INTO the string, so the following text reflows
-    // to its right instead of being covered by an overlay. On success
-    // (inserted just now, or already there) there is no overlay to
-    // add — drop any overlay badge an earlier pass/build left on
-    // this line, so the occurrence never shows two badges.
-    if (FBPInlineBadgeForMatch(view, target, &source, layoutWidth)) {
-        UIView *stale = FBPExistingBadgeForOccurrence(superview, CGPointMake(badgeX, badgeY));
-        if (stale) [stale removeFromSuperview];
-        FBPTraceFire("verifiedBadge.attached.superview");
-        return;
+    // to its right instead of being covered by an overlay.
+    //   * Root cause 10 — the inline attachment is INVISIBLE. The
+    //     insert reserves the space (build #14 log 15:26: "attach
+    //     inline" for the post header AND the comment; screenshots
+    //     15:26-15:28 show "Phung The Anh [gap] đã cập nhật..." and
+    //     "Phung The Anh [gap] · 1 ngày · Tác giả" with the following
+    //     text pushed right but NO blue check in the gap). Facebook's
+    //     rich text views paint with CoreText (FBRichTextLayer /
+    //     CTFramesetter), which lays out the attachment run and
+    //     reserves its advance but never paints an
+    //     NSTextAttachment image the way UIKit TextKit does — the
+    //     attachment's image is simply never drawn. So the inline
+    //     insert is kept as a SPACER (it is what pushes the following
+    //     text right), and the visible badge is drawn as an overlay
+    //     exactly in its gap: right after the name's end plus the
+    //     non-breaking space the insert placed there. The overlay
+    //     reuses the same badge image, size and window-wide dedupe
+    //     as the plain overlay below, so one occurrence never shows
+    //     two badges. When the inline insert is stripped (toggle
+    //     off), the scan's cleanup sweep removes this overlay too,
+    //     because its host is no longer wanted by any kept match.
+    BOOL inlineDone = FBPInlineBadgeForMatch(view, target, &source, layoutWidth);
+    CGPoint badgePoint;
+    if (inlineDone) {
+        UIFont *nameFont = FBPFontAtIndex(source.attr, source.nameRange.location)
+            ?: (source.fontSize > 0 ? [UIFont boldSystemFontOfSize:source.fontSize]
+                                    : [UIFont boldSystemFontOfSize:17]);
+        NSAttributedString *gapAttr = [[NSAttributedString alloc]
+            initWithString:@"\u00A0"
+                attributes:@{ NSFontAttributeName : nameFont }];
+        CGFloat gapW = ceil([gapAttr boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+                                                   options:NSStringDrawingUsesLineFragmentOrigin
+                                                   context:nil].size.width);
+        badgePoint = CGPointMake(origin.x + endX + gapW, badgeY);
+    } else {
+        badgePoint = CGPointMake(badgeX, badgeY);
     }
     // Second net: never attach a badge off-screen horizontally. A
     // badge whose centre lands outside the key window (the 40x40
@@ -1503,8 +1557,8 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     // which scrolls back with it.
     UIWindow *keyWindow = FBPVerifiedBadgeKeyWindow();
     if (keyWindow) {
-        CGPoint badgeCentre = [superview convertPoint:CGPointMake(badgeX + size / 2.0,
-                                                                  badgeY + size / 2.0)
+        CGPoint badgeCentre = [superview convertPoint:CGPointMake(badgePoint.x + size / 2.0,
+                                                                  badgePoint.y + size / 2.0)
                                                toView:keyWindow];
         if (badgeCentre.x < -8 || badgeCentre.x > CGRectGetWidth(keyWindow.bounds) + 8) return;
     }
@@ -1521,7 +1575,6 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     // occurrence (the header is rendered by two parallel text views).
     // If that badge is at (approximately) the right place, leave it;
     // if it is misplaced, drop it and attach the correct one.
-    CGPoint badgePoint = CGPointMake(badgeX, badgeY);
     UIView *existing = FBPExistingBadgeForOccurrence(superview, badgePoint);
     if (existing) {
         CGPoint centre = [existing convertPoint:CGPointMake(CGRectGetMidX(existing.bounds),
@@ -1538,11 +1591,17 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     }
     if (FBPAttachBadgeAtPoint(superview, badgePoint, size)) {
         FBPTraceFire("verifiedBadge.attached.superview");
-        FBPDiag(@"verifiedBadge", @"attach superview %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) size=%.0f nameW=%.0f font=%.0f layoutW=%.0f layerOff=(%.0f,%.0f)",
-                NSStringFromClass([superview class]), NSStringFromClass([view class]),
+        // Route tells the next log which path placed this badge:
+        // "inline+overlay" means the inline spacer pushed the text
+        // right and this overlay is the visible check in its gap;
+        // "superview" is the plain overlay (exact strings, or the
+        // inline insert failed).
+        NSString *route = inlineDone ? @"inline+overlay" : @"superview";
+        FBPDiag(@"verifiedBadge", @"attach %@ %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) size=%.0f nameW=%.0f font=%.0f layoutW=%.0f layerOff=(%.0f,%.0f)",
+                route, NSStringFromClass([superview class]), NSStringFromClass([view class]),
                 CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
                 CGRectGetWidth(view.frame), CGRectGetHeight(view.frame),
-                badgeX, badgeY, size, endX - startX, source.fontSize, layoutWidth,
+                badgePoint.x, badgePoint.y, size, endX - startX, source.fontSize, layoutWidth,
                 source.textOffset.x, source.textOffset.y);
     }
 }
