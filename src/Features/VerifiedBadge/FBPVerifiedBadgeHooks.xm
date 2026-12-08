@@ -282,16 +282,16 @@ static BOOL FBPNameGeometryInAttributedString(NSAttributedString *attr, NSRange 
                                               CGFloat *outLineMidY) {
     if (!attr.length || nameRange.location == NSNotFound ||
         NSMaxRange(nameRange) > attr.length || layoutWidth < 20) return NO;
-    NSMutableAttributedString *mutable = [attr mutableCopy];
-    NSRange fullRange = NSMakeRange(0, mutable.length);
+    NSMutableAttributedString *mutableAttr = [attr mutableCopy];
+    NSRange fullRange = NSMakeRange(0, mutableAttr.length);
     NSMutableParagraphStyle *style = [[NSMutableParagraphStyle alloc] init];
-    NSParagraphStyle *existing = [mutable attribute:NSParagraphStyleAttributeName
-                                            atIndex:MIN(nameRange.location, mutable.length - 1)
+    NSParagraphStyle *existing = [mutableAttr attribute:NSParagraphStyleAttributeName
+                                            atIndex:MIN(nameRange.location, mutableAttr.length - 1)
                                      effectiveRange:NULL];
     if (existing) style = [existing mutableCopy];
     style.alignment = alignment;
-    [mutable addAttribute:NSParagraphStyleAttributeName value:style range:fullRange];
-    NSTextStorage *storage = [[NSTextStorage alloc] initWithAttributedString:mutable];
+    [mutableAttr addAttribute:NSParagraphStyleAttributeName value:style range:fullRange];
+    NSTextStorage *storage = [[NSTextStorage alloc] initWithAttributedString:mutableAttr];
     NSLayoutManager *manager = [[NSLayoutManager alloc] init];
     NSTextContainer *container = [[NSTextContainer alloc] initWithSize:CGSizeMake(layoutWidth, CGFLOAT_MAX)];
     container.lineFragmentPadding = 0;
@@ -681,7 +681,9 @@ static BOOL FBPResolveNameSource(UIView *view, NSString *target, FBPNameSource *
     if (!FBPNameRangeInString(text, target, &range)) return NO;
     UIFont *font = nil;
     if ([view respondsToSelector:@selector(font)]) {
-        id v = [(id)view font];
+        // `font` on a bare id resolves to a CoreFoundation accessor
+        // returning CFTypeRef, so cast to UIFont* first.
+        UIFont *v = (UIFont *)[(id)view font];
         if ([v isKindOfClass:UIFont.class]) font = v;
     }
     if (!font) {
