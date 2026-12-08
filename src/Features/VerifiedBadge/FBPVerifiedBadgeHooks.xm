@@ -104,6 +104,52 @@
 //     and measures the name with its own fonts; and the dedupe
 //     now compares badge CENTRES (it used to compare a centre
 //     with a top-left point, so it almost never matched).
+//   * Root cause 8 — wrong FONT SOURCE, text inset, parasitic
+//     matches, cross-subtree duplicates (build #11, screenshots
+//     13:49 + log exported 13:57 08/12/26). The profile main name
+//     is correct (font=24, nameW=170) and must not change; the
+//     other surfaces are still wrong, for four separate reasons,
+//     all visible in the log's attach lines:
+//     (a) the font is the BODY font, not the name run's bold font:
+//     post header logs font=15 nameW=106, comment font=13 nameW=92
+//     — the resolver fell through to the plain-string fallback
+//     (view.font) because the layer lookup only checked
+//     `attributedString` (cap 32) and never `attributedText` or a
+//     CATextLayer's `string`, so the real rich-text string — with
+//     the bold name run — was never found. (b) font=0: the top bar
+//     logs font=0 nameW=83 for a ~107pt name — its attributed
+//     string carries the font as a CoreText font
+//     (kCTFontAttributeName), not NSFontAttributeName, so the
+//     lookup found nothing and the string measured at the ~12pt
+//     default; the badge landed ~24pt short, on top of "h".
+//     (c) the comment's text starts ~27pt inside its container
+//     (frame 197x19 in a superview starting ~34pt on screen, text
+//     from ~61pt), but the code assumed the text starts at the
+//     view's left edge, so its badge sat ~26pt short; the text is
+//     painted by a layer, and the layer's frame within the view IS
+//     that inset. (d) parasitic matches: a 44x44 touch component
+//     (nameW=119, badge at (121,86)), a 54x46 announcing control
+//     (nameW=126, badge (130,10)) and a 40x40 plain view (nameW=119,
+//     badge (513,93) — off the 430pt screen) all matched via an
+//     accessibility label that DESCRIBES the post/comment, not text
+//     they render; the 54x46 one is the comment's second badge.
+//     The dedupe could not see it either: it searched the host
+//     plus two ancestors, but the comment's two badges live in
+//     different subtrees whose common ancestor is the cell.
+//     Fixed: the resolver now (i) reads the font at the name range
+//     via NSFontAttributeName AND kCTFontAttributeName, and
+//     normalises a font-less string with the best-guess font on
+//     the name range before measuring; (ii) looks for the layer's
+//     string under `attributedString`, `attributedText` and
+//     CATextLayer `string` (cap 128) and records the text layer's
+//     frame as the text's origin/width inside its view; (iii)
+//     builds the plain-string fallback with the name range BOLD,
+//     as Facebook renders it; (iv) rejects a match whose measured
+//     name is far wider than the view itself, or whose badge
+//     would land off-screen horizontally; (v) dedupes window-wide,
+//     not just host-plus-two-ancestors; (vi) never lets the
+//     simulated layout wrap the name — a wrapped name's union
+//     rect ends at the first line, not at the name's end.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -122,21 +168,32 @@
 //      -didMoveToWindow, and UIViewController -viewDidAppear:,
 //      debounced ~0.3s and throttled to one pass per 0.75s.
 //
-// Honest limitation: the badge position is computed from the name's
-// glyph rect in the attributed string's own layout. That is exact for
-// UILabels and for text views that expose their attributed string.
-// For a container view (Bloks/flexbox) that exposes no font at all,
-// the font is looked up on a descendant text view or on the text
-// layer, and only as a last resort estimated from the view's height —
-// if none of those finds the real font, the badge can still sit a few
-// points off. The attach log lines carry the measured name width and
-// font size, so that case is visible in the log instead of silent.
+// Honest limitation: the badge is an OVERLAY — it is drawn on top of
+// the text, it does not push the following text aside the way a real
+// inline badge does. Placed at the true end of the name it reads
+// correctly, but the word right after the name ("đã", "· 1 ngày")
+// starts ~5pt later and the 20pt badge covers its first ~15pt, so
+// that word looks partly hidden until Facebook's layout makes room
+// for it — which an overlay cannot do. Inserting the badge INTO the
+// attributed string as a text attachment would fix that, but the
+// post/comment strings are owned by Facebook's ComponentKit layout
+// and mutating them risks breaking link ranges and tap handling, so
+// it is deliberately not attempted. The position itself is computed
+// from the name's glyph rect in the attributed string's own layout:
+// exact for UILabels and for text views/layers that expose their
+// attributed string (including CoreText fonts). For a container that
+// exposes no string at all, the font is estimated from the view's
+// height and the name range is assumed bold — the badge can then sit
+// a few points off. The attach log lines carry the measured name
+// width, font size, layout width and layer offset, so that case is
+// visible in the log instead of silent.
 
 #import "FBPlus.h"
 #import "FBPPrefs.h"
 #import "FBPHeaders.h"
 #import "FBPTrace.h"
 
+#import <CoreText/CoreText.h>
 #import <objc/runtime.h>
 
 // Tag for the badge image view, found again with -viewWithTag: rather than
@@ -147,6 +204,10 @@ static const NSInteger kFBPVerifiedBadgeTag = 0xFB01;
 // window scan below, but the UILabel fast path above it needs it too.
 static BOOL FBPNameRangeInString(NSString *candidate, NSString *target,
                                  NSRange *outRange);
+
+// The key window lives with the scan below, but the window-wide dedupe
+// above it needs it too.
+static UIWindow *FBPVerifiedBadgeKeyWindow(void);
 
 // The scan's display-text helper lives below too; the name-source
 // resolver (used by both attach paths) needs it.
@@ -319,6 +380,74 @@ static CGFloat FBPNameAdvanceWidth(NSAttributedString *attr, NSRange nameRange) 
     return ceil(size.width);
 }
 
+/// The font at `index` of `attr`, from NSFontAttributeName or from a
+/// CoreText font (kCTFontAttributeName) — Facebook's rich-text strings
+/// sometimes carry the font only as a CTFont, in which case an
+/// NSFont-only lookup reports font=0 and the string measures at the
+/// ~12pt default (build #11 log: top bar font=0, nameW=83 for a ~107pt
+/// name). UIFont and CTFont are toll-free bridged, so a CTFont reads
+/// as a UIFont. Returns nil when the string carries no font at all
+/// at that index.
+static UIFont *FBPFontAtIndex(NSAttributedString *attr, NSUInteger index) {
+    if (!attr.length) return nil;
+    NSUInteger loc = MIN(index, attr.length - 1);
+    id fontValue = [attr attribute:NSFontAttributeName atIndex:loc effectiveRange:NULL];
+    if ([fontValue isKindOfClass:UIFont.class]) return (UIFont *)fontValue;
+    // A CTFont stored under NSFontAttributeName, or any other font
+    // object: toll-free bridged, it reads as a UIFont. Only plain
+    // strings/numbers (never a font) are excluded.
+    if (fontValue && ![fontValue isKindOfClass:NSString.class] &&
+        ![fontValue isKindOfClass:NSNumber.class]) {
+        return (UIFont *)fontValue;
+    }
+    id ctFont = [attr attribute:(__bridge NSString *)kCTFontAttributeName
+                        atIndex:loc
+                 effectiveRange:NULL];
+    if (ctFont && ![ctFont isKindOfClass:NSString.class] &&
+        ![ctFont isKindOfClass:NSNumber.class]) {
+        return (UIFont *)ctFont;
+    }
+    return nil;
+}
+
+/// Best-effort font for a view when no attributed string yields one:
+/// the view's own `font` property, else a size estimated from a
+/// single-line-looking view's height, else 17pt system. Used to
+/// normalise a font-less attributed string (below) and as the last
+/// resort for a plain string. Never a substitute for the attributed
+/// string's own per-run fonts — the layer/descendant lookups are what
+/// find the real font.
+static UIFont *FBPBestGuessFontForView(UIView *view) {
+    if ([view respondsToSelector:@selector(font)]) {
+        // `font` on a bare id resolves to a CoreFoundation accessor
+        // returning CFTypeRef, so cast to UIFont* first (same note as
+        // the old step-(d) code this was extracted from).
+        UIFont *v = (UIFont *)[(id)view font];
+        if ([v isKindOfClass:UIFont.class]) return v;
+    }
+    CGFloat h = CGRectGetHeight(view.bounds);
+    if (h >= 16 && h <= 34) {
+        return [UIFont systemFontOfSize:MAX(13.0, MIN(30.0, h / 1.15))];
+    }
+    return [UIFont systemFontOfSize:17];
+}
+
+/// Returns `attr` unchanged when its name range already carries a
+/// usable font, otherwise a copy with `fallbackFont` set on the name
+/// range. Measuring a font-less string uses the ~12pt default, which
+/// is what put the top-bar badge ~24pt short — so the string is
+/// normalised BEFORE any measurement, never after.
+static NSAttributedString *FBPAttributedStringByEnsuringFontForNameRange(NSAttributedString *attr,
+                                                                          NSRange nameRange,
+                                                                          UIFont *fallbackFont) {
+    if (!attr.length || nameRange.location == NSNotFound) return attr;
+    if (FBPFontAtIndex(attr, nameRange.location)) return attr;
+    if (!fallbackFont) return attr;
+    NSMutableAttributedString *mutableAttr = [attr mutableCopy];
+    [mutableAttr addAttribute:NSFontAttributeName value:fallbackFont range:nameRange];
+    return mutableAttr;
+}
+
 /// Lays `attr` out in a container `layoutWidth` wide with `alignment`
 /// and returns, through the out-parameters, the x of the name's first
 /// glyph, the x just past its last glyph, and the vertical centre of
@@ -355,6 +484,30 @@ static BOOL FBPNameGeometryInAttributedString(NSAttributedString *attr, NSRange 
     NSRange glyphRange = [manager glyphRangeForCharacterRange:nameRange actualCharacterRange:NULL];
     if (!glyphRange.length) return NO;
     CGRect glyphRect = [manager boundingRectForGlyphRange:glyphRange inTextContainer:container];
+    // If the name's glyphs span more than one line fragment, the
+    // simulated layout WRAPPED the name (the container is narrower
+    // than the name) — the union rect's right edge is then the FIRST
+    // line's end, not the name's end. A real single-line title
+    // truncates rather than wraps, so fall back to the name's own
+    // advance width placed by the paragraph alignment, on the first
+    // line's centre.
+    CGRect firstFrag = [manager lineFragmentRectForGlyphAtIndex:glyphRange.location effectiveRange:NULL];
+    CGRect lastFrag = [manager lineFragmentRectForGlyphAtIndex:NSMaxRange(glyphRange) - 1 effectiveRange:NULL];
+    if (fabs(CGRectGetMinY(firstFrag) - CGRectGetMinY(lastFrag)) > 0.5) {
+        CGFloat wrappedNameW = FBPNameAdvanceWidth(attr, nameRange);
+        CGFloat wrappedStartX = 0;
+        if (alignment == NSTextAlignmentCenter) wrappedStartX = (layoutWidth - wrappedNameW) / 2.0;
+        else if (alignment == NSTextAlignmentRight) wrappedStartX = layoutWidth - wrappedNameW;
+        if (wrappedStartX < 0) wrappedStartX = 0;
+        if (outStartX) *outStartX = wrappedStartX;
+        if (outEndX) *outEndX = wrappedStartX + wrappedNameW;
+        if (outLineMidY) {
+            CGRect usedRect = [manager lineFragmentUsedRectForGlyphAtIndex:glyphRange.location
+                                                            effectiveRange:NULL];
+            *outLineMidY = CGRectGetMidY(usedRect);
+        }
+        return YES;
+    }
     // The x just past the name's advance: the next glyph's origin when
     // it starts on the same line fragment, else the ink rect's right edge.
     // Either can fall short of the true advance end (ink does not fill
@@ -405,12 +558,16 @@ static UIView *FBPBadgeOnSameLine(UIView *root, CGPoint windowPoint, UIView *hos
     if (!root) return nil;
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:root];
     NSInteger visited = 0;
-    while (stack.count && visited < 1000) {
+    while (stack.count && visited < 4000) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
         visited++;
         if (view.tag == kFBPVerifiedBadgeTag) {
             if (view.superview == host) continue;
+            // The Settings self-test badge is not a feed badge: it must
+            // never count as the duplicate of a post/comment badge (and
+            // vice versa).
+            if (FBPViewIsInOwnSettings(view)) continue;
             CGPoint centre = [view convertPoint:CGPointMake(CGRectGetMidX(view.bounds),
                                                             CGRectGetMidY(view.bounds))
                                             toView:nil];
@@ -424,9 +581,20 @@ static UIView *FBPBadgeOnSameLine(UIView *root, CGPoint windowPoint, UIView *hos
 }
 
 /// The badge for this name occurrence, if one already exists on the
-/// same line in the host or up to two ancestors' subtrees.
+/// same line ANYWHERE in the key window. The old search (host plus
+/// two ancestors) could not see a badge in a different subtree: the
+/// comment's two badges live in parallel subtrees — a ComponentKit
+/// text view and a touch-state wrapper around the same comment —
+/// whose common ancestor is the cell, three levels up, so the
+/// comment got two badges (build #11 screenshots). A window-wide
+/// search is one traversal per attach (a few attaches per pass), and
+/// the same-line box keeps it from suppressing a different
+/// occurrence. Falls back to the host's subtree when there is no key
+/// window yet (early launch).
 static UIView *FBPExistingBadgeForOccurrence(UIView *host, CGPoint pointInHost) {
     CGPoint windowPoint = [host convertPoint:pointInHost toView:nil];
+    UIWindow *window = FBPVerifiedBadgeKeyWindow();
+    if (window) return FBPBadgeOnSameLine(window, windowPoint, host);
     UIView *found = FBPBadgeOnSameLine(host, windowPoint, host);
     if (found) return found;
     UIView *ancestor = host.superview;
@@ -518,6 +686,11 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
         : [[NSAttributedString alloc] initWithString:text
                                           attributes:@{ NSFontAttributeName :
                                                             (label.font ?: [UIFont systemFontOfSize:17]) }];
+    // A font-less attributed string measures at the ~12pt default
+    // (build #11 log: top bar font=0, nameW=83) — normalise it with
+    // the label's own font on the name range before measuring.
+    attr = FBPAttributedStringByEnsuringFontForNameRange(attr, nameRange,
+                                                         label.font ?: [UIFont systemFontOfSize:17]);
     NSTextAlignment alignment = FBPAlignmentInAttributedString(attr, nameRange, label.textAlignment);
     CGFloat layoutWidth = CGRectGetWidth(label.bounds);
     CGFloat startX = 0, endX = 0, lineMidY = 0;
@@ -529,9 +702,7 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
         // on the whole (multi-line) label, which is what dropped the
         // comment badge onto the URL line. Its centre sits on the
         // name line's centre, sized to the name's font.
-        UIFont *nameFont = [attr attribute:NSFontAttributeName
-                                   atIndex:nameRange.location
-                            effectiveRange:NULL];
+        UIFont *nameFont = FBPFontAtIndex(attr, nameRange.location);
         CGFloat size = FBPVerifiedBadgeSizeForFontSize(nameFont ? nameFont.pointSize : 0);
         CGFloat badgeY = lineMidY - size / 2.0;
         if (badgeY < 0) badgeY = 0;
@@ -546,9 +717,7 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
     // centring on a two-line label's height is what put the comment
     // badge on the URL line. If the label has no height yet either,
     // the next layout pass retries with the geometry path above.
-    UIFont *font = [attr attribute:NSFontAttributeName
-                           atIndex:nameRange.location
-                    effectiveRange:NULL]
+    UIFont *font = FBPFontAtIndex(attr, nameRange.location)
         ?: (label.font ?: [UIFont systemFontOfSize:17]);
     CGFloat size = FBPVerifiedBadgeSizeForFontSize(font.pointSize);
     CGFloat nameW = FBPNameAdvanceWidth(attr, nameRange);
@@ -650,29 +819,44 @@ static BOOL FBPViewMatchesName(UIView *view, NSString *target, NSRange *outRange
 /// `ownerIsTextView` is YES that view's bounds are the text's layout
 /// container, and when NO the string came from a layer or an
 /// accessibility label on a container view, whose frame is NOT the
-/// text's layout container (see FBPAttachBadgeForMatch).
+/// text's layout container (see FBPAttachBadgeForMatch). When the
+/// string came from a layer, `textOffset`/`textWidth` carry that
+/// layer's frame within the owner (see FBPAttributedStringFromLayers);
+/// otherwise they are (0,0)/0.
 typedef struct {
     NSAttributedString *attr;
     NSRange nameRange;
     UIView *owner;
     BOOL ownerIsTextView;
     CGFloat fontSize; // point size of the font at the name range (diagnostics)
+    // Where the text actually sits inside `owner`, when the string came
+    // from a text layer: the layer's frame within the owner view. (0,0)
+    // and 0 mean "the owner's bounds are the layout container" (a
+    // genuine text view, or a string with no layer). A comment's text
+    // layer starts ~27pt inside its container, after the avatar —
+    // ignoring that offset is what put the comment badge ~26pt short
+    // (build #11 log).
+    CGPoint textOffset;
+    CGFloat textWidth;
 } FBPNameSource;
 
 static BOOL FBPNameSourceFromAttributedString(NSAttributedString *attr, NSString *target,
                                               UIView *owner, BOOL ownerIsTextView,
-                                              FBPNameSource *out) {
+                                              UIFont *fallbackFont, FBPNameSource *out) {
     if (!attr.length) return NO;
     NSRange range;
     if (!FBPNameRangeInString(attr.string, target, &range)) return NO;
-    UIFont *font = [attr attribute:NSFontAttributeName
-                           atIndex:range.location
-                    effectiveRange:NULL];
-    out->attr = attr;
+    // Normalise BEFORE measuring: a font-less string measures at the
+    // ~12pt default (build #11 log: top bar font=0, nameW=83).
+    NSAttributedString *useAttr = FBPAttributedStringByEnsuringFontForNameRange(attr, range, fallbackFont);
+    UIFont *font = FBPFontAtIndex(useAttr, range.location);
+    out->attr = useAttr;
     out->nameRange = range;
     out->owner = owner;
     out->ownerIsTextView = ownerIsTextView;
     out->fontSize = font ? font.pointSize : 0;
+    out->textOffset = CGPointZero;
+    out->textWidth = 0;
     return YES;
 }
 
@@ -709,20 +893,85 @@ static UIView *FBPDescendantTextViewWithName(UIView *view, NSString *target) {
 /// An attributed string containing `target` from `layer` or one of its
 /// sublayers (ComponentKit/Bloks paint text into layers — FBRichTextLayer
 /// carries the attributed string — not into views), or nil. Capped so a
-/// deep layer tree cannot stall a scan pass.
-static NSAttributedString *FBPAttributedStringFromLayers(CALayer *layer, NSString *target) {
+/// deep layer tree cannot stall a scan pass. The old version only
+/// checked `attributedString` (cap 32): the post header and comment
+/// strings were never found that way, so the resolver fell through to
+/// the plain-string fallback with the BODY font (build #11 log: post
+/// header font=15, comment font=13). This version also checks
+/// `attributedText` and a CATextLayer's `string` (which may be an
+/// NSAttributedString, or an NSString — then the string is built with
+/// the layer's own font, bold on the name range), and returns the
+/// layer that owned the string plus its frame offset within the
+/// view's layer, so the caller can place the badge where the text
+/// actually starts instead of at the view's left edge.
+static NSAttributedString *FBPAttributedStringFromLayers(CALayer *layer, NSString *target,
+                                                         CALayer **outLayer, CGPoint *outOffset,
+                                                         UIFont *fallbackFont) {
     if (!layer) return nil;
     NSMutableArray<CALayer *> *queue = [NSMutableArray arrayWithObject:layer];
     NSInteger visited = 0;
-    while (queue.count && visited < 32) {
+    while (queue.count && visited < 128) {
         CALayer *candidate = queue[0];
         [queue removeObjectAtIndex:0];
         visited++;
+        NSAttributedString *found = nil;
         if ([candidate respondsToSelector:@selector(attributedString)]) {
             id v = [(id)candidate attributedString];
-            if ([v isKindOfClass:NSAttributedString.class]) {
-                NSRange r;
-                if (FBPNameRangeInString(((NSAttributedString *)v).string, target, &r)) return v;
+            if ([v isKindOfClass:NSAttributedString.class]) found = v;
+        }
+        if (!found && [candidate respondsToSelector:@selector(attributedText)]) {
+            id v = [(id)candidate attributedText];
+            if ([v isKindOfClass:NSAttributedString.class]) found = v;
+        }
+        if (!found && [candidate isKindOfClass:CATextLayer.class]) {
+            CATextLayer *textLayer = (CATextLayer *)candidate;
+            id s = textLayer.string;
+            if ([s isKindOfClass:NSAttributedString.class]) {
+                found = s;
+            } else if ([s isKindOfClass:NSString.class]) {
+                // A CATextLayer with a plain string: build an attributed
+                // string from the layer's own font (a CTFont when the
+                // layer carries one, else its fontSize, bold on the
+                // name range as Facebook renders it), falling back to
+                // the view's best-guess font.
+                CGFloat fontSize = textLayer.fontSize;
+                UIFont *layerFontAsUIFont = nil;
+                CFTypeRef layerFont = textLayer.font;
+                if (layerFont && CFGetTypeID(layerFont) == CTFontGetTypeID()) {
+                    layerFontAsUIFont = (__bridge UIFont *)layerFont;
+                }
+                UIFont *bodyFont = layerFontAsUIFont
+                    ?: (fontSize > 0 ? [UIFont systemFontOfSize:fontSize]
+                                     : (fallbackFont ?: [UIFont systemFontOfSize:17]));
+                UIFont *nameFont = layerFontAsUIFont
+                    ?: (fontSize > 0 ? [UIFont boldSystemFontOfSize:fontSize] : bodyFont);
+                NSMutableAttributedString *built =
+                    [[NSMutableAttributedString alloc] initWithString:(NSString *)s
+                                                           attributes:@{ NSFontAttributeName : bodyFont }];
+                NSRange nameRange;
+                if (FBPNameRangeInString((NSString *)s, target, &nameRange)) {
+                    [built addAttribute:NSFontAttributeName value:nameFont range:nameRange];
+                }
+                found = built;
+            }
+        }
+        if (found) {
+            NSRange r;
+            if (FBPNameRangeInString(found.string, target, &r)) {
+                if (outLayer) *outLayer = candidate;
+                if (outOffset) {
+                    // The layer's frame origin within the view's layer:
+                    // sum the frame origins up the superlayer chain.
+                    // (Bounds origins and transforms are assumed zero,
+                    // as they are for Facebook's text layers.)
+                    CGPoint offset = CGPointZero;
+                    for (CALayer *l = candidate; l && l != layer; l = l.superlayer) {
+                        offset.x += CGRectGetMinX(l.frame);
+                        offset.y += CGRectGetMinY(l.frame);
+                    }
+                    *outOffset = offset;
+                }
+                return found;
             }
         }
         for (CALayer *sub in candidate.sublayers) [queue addObject:sub];
@@ -733,13 +982,17 @@ static NSAttributedString *FBPAttributedStringFromLayers(CALayer *layer, NSStrin
 /// Resolves how to measure the name in `view`: the attributed string to
 /// lay out, the view that owns it, and whether that owner is a genuine
 /// text view. Order: the view's own attributed string; a descendant
-/// text view's; a layer's; the view's `font` property; a plain string
-/// with a font estimated from the view's height (single-line views
-/// only); finally 17pt system. The 17pt fallback is what put the
+/// text view's; a layer's (attributedString, attributedText or
+/// CATextLayer string, with the layer's frame as the text's origin);
+/// a plain string with the view's best-guess font, the name range
+/// BOLD as Facebook renders it. The 17pt fallback is what put the
 /// profile badge 48pt short — the profile name renders at ~24pt, and
 /// nothing in the old code ever looked past the hosting view for the
-/// real font.
+/// real font. The plain-string font is the BODY font (build #11 log:
+/// post header font=15, comment font=13), so it is only ever a last
+/// resort — the layer lookup above is what must find the real font.
 static BOOL FBPResolveNameSource(UIView *view, NSString *target, FBPNameSource *out) {
+    UIFont *fallbackFont = FBPBestGuessFontForView(view);
     // (a) The view's own attributed string.
     NSAttributedString *attr = nil;
     if ([view respondsToSelector:@selector(attributedText)]) {
@@ -750,7 +1003,7 @@ static BOOL FBPResolveNameSource(UIView *view, NSString *target, FBPNameSource *
         id v = [(id)view attributedString];
         if ([v isKindOfClass:NSAttributedString.class]) attr = v;
     }
-    if (attr && FBPNameSourceFromAttributedString(attr, target, view, YES, out)) return YES;
+    if (attr && FBPNameSourceFromAttributedString(attr, target, view, YES, fallbackFont, out)) return YES;
     // (b) A descendant text view's attributed string.
     UIView *desc = FBPDescendantTextViewWithName(view, target);
     if (desc) {
@@ -763,37 +1016,37 @@ static BOOL FBPResolveNameSource(UIView *view, NSString *target, FBPNameSource *
             id v = [(id)desc attributedString];
             if ([v isKindOfClass:NSAttributedString.class]) dattr = v;
         }
-        if (dattr && FBPNameSourceFromAttributedString(dattr, target, desc, YES, out)) return YES;
+        if (dattr && FBPNameSourceFromAttributedString(dattr, target, desc, YES, fallbackFont, out)) return YES;
     }
-    // (c) A layer's attributed string (Bloks/ComponentKit paint layers).
-    NSAttributedString *layerAttr = FBPAttributedStringFromLayers(view.layer, target);
-    if (layerAttr && FBPNameSourceFromAttributedString(layerAttr, target, view, NO, out)) return YES;
-    // (d)+(e)+(f) Plain string with a font.
+    // (c) A layer's attributed string (Bloks/ComponentKit paint layers),
+    // with the layer's frame as the text's origin inside the view.
+    CALayer *textLayer = nil;
+    CGPoint layerOffset = CGPointZero;
+    NSAttributedString *layerAttr = FBPAttributedStringFromLayers(view.layer, target,
+                                                                  &textLayer, &layerOffset,
+                                                                  fallbackFont);
+    if (layerAttr && FBPNameSourceFromAttributedString(layerAttr, target, view, NO, fallbackFont, out)) {
+        out->textOffset = layerOffset;
+        if (textLayer && CGRectGetWidth(textLayer.frame) > 0) {
+            out->textWidth = CGRectGetWidth(textLayer.frame);
+        }
+        return YES;
+    }
+    // (d)+(e)+(f) Plain string with a font. The name in Facebook
+    // headers renders bold, a point or two larger than the body text
+    // around it, so the name range gets the bold variant — building
+    // the whole string with the (regular) body font is what measured
+    // the post header at 15pt and the comment at 13pt.
     NSString *text = FBPViewDisplayText(view);
     if (!text) return NO;
     NSRange range;
     if (!FBPNameRangeInString(text, target, &range)) return NO;
-    UIFont *font = nil;
-    if ([view respondsToSelector:@selector(font)]) {
-        // `font` on a bare id resolves to a CoreFoundation accessor
-        // returning CFTypeRef, so cast to UIFont* first.
-        UIFont *v = (UIFont *)[(id)view font];
-        if ([v isKindOfClass:UIFont.class]) font = v;
-    }
-    if (!font) {
-        // Single-line-looking view: estimate the point size from its
-        // height. A tight single-line text view is about one line high;
-        // this is a best effort only — the descendant/layer lookups
-        // above are what find the real font.
-        CGFloat h = CGRectGetHeight(view.bounds);
-        if (h >= 16 && h <= 34) {
-            font = [UIFont systemFontOfSize:MAX(13.0, MIN(30.0, h / 1.15))];
-        }
-    }
-    if (!font) font = [UIFont systemFontOfSize:17];
-    NSAttributedString *plain = [[NSAttributedString alloc] initWithString:text
-                                                                 attributes:@{ NSFontAttributeName : font }];
-    if (FBPNameSourceFromAttributedString(plain, target, view, NO, out)) return YES;
+    NSMutableAttributedString *plain = [[NSMutableAttributedString alloc] initWithString:text
+                                                                               attributes:@{ NSFontAttributeName : fallbackFont }];
+    [plain addAttribute:NSFontAttributeName
+                  value:[UIFont boldSystemFontOfSize:fallbackFont.pointSize]
+                  range:range];
+    if (FBPNameSourceFromAttributedString(plain, target, view, NO, fallbackFont, out)) return YES;
     return NO;
 }
 
@@ -827,6 +1080,18 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     if (source.ownerIsTextView) {
         layoutWidth = CGRectGetWidth(source.owner.bounds);
         origin = [superview convertPoint:CGPointZero fromView:source.owner];
+    } else if (source.textWidth > 0) {
+        // The string came from a text layer: the layer's frame is the
+        // text's own layout container, wherever it sits inside the
+        // view. A comment's text layer starts ~27pt inside its
+        // container, after the avatar — using the view's bounds
+        // instead is what put the comment badge ~26pt short (build
+        // #11 log). The layer's frame already reflects centring too,
+        // so the alignment simulation inside that width is exact.
+        layoutWidth = source.textWidth;
+        origin = [superview convertPoint:CGPointZero fromView:source.owner];
+        origin.x += source.textOffset.x;
+        origin.y += source.textOffset.y;
     } else if (alignment == NSTextAlignmentCenter) {
         layoutWidth = CGRectGetWidth(superview.bounds);
         origin = CGPointMake(0, [superview convertPoint:CGPointZero fromView:source.owner].y);
@@ -837,10 +1102,34 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     CGFloat startX = 0, endX = 0, lineMidY = 0;
     if (!FBPNameGeometryInAttributedString(source.attr, source.nameRange, layoutWidth, alignment,
                                            &startX, &endX, &lineMidY)) return;
+    // A view cannot display a name far wider than itself. When the
+    // measured name is much wider than the view, the match came from
+    // an accessibility label on a control that merely DESCRIBES the
+    // post/comment — a 44x44 touch component (nameW=119, badge at
+    // (121,86)), a 54x46 announcing control (nameW=126, the
+    // comment's second badge) and a 40x40 plain view (nameW=119,
+    // badge at (513,93), off-screen) in build #11's log — not from
+    // text the view renders. Reject those instead of badging thin
+    // air. Genuine text views pass easily: the profile name is 170pt
+    // in a 175pt view, the post header 106pt in a 330pt view.
+    if (endX - startX > CGRectGetWidth(view.bounds) * 1.5 + 8.0) return;
     CGFloat size = FBPVerifiedBadgeSizeForFontSize(source.fontSize);
     CGFloat badgeX = origin.x + endX + 4.0;
     CGFloat badgeY = origin.y + lineMidY - size / 2.0;
     if (badgeY < 0) badgeY = 0;
+    // Second net: never attach a badge off-screen horizontally. A
+    // badge whose centre lands outside the key window (the 40x40
+    // view's badge computed to x=513 on a 430pt screen) is a
+    // parasitic match even if the width check above passed. Vertical
+    // is allowed: a cell scrolled off-screen still owns its badge,
+    // which scrolls back with it.
+    UIWindow *keyWindow = FBPVerifiedBadgeKeyWindow();
+    if (keyWindow) {
+        CGPoint badgeCentre = [superview convertPoint:CGPointMake(badgeX + size / 2.0,
+                                                                  badgeY + size / 2.0)
+                                               toView:keyWindow];
+        if (badgeCentre.x < -8 || badgeCentre.x > CGRectGetWidth(keyWindow.bounds) + 8) return;
+    }
 
     // The badge must not be clipped by its host, but a scroll/collection
     // view clips for a reason (its content scrolls under its bounds), so
@@ -871,11 +1160,12 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     }
     if (FBPAttachBadgeAtPoint(superview, badgePoint, size)) {
         FBPTraceFire("verifiedBadge.attached.superview");
-        FBPDiag(@"verifiedBadge", @"attach superview %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) size=%.0f nameW=%.0f font=%.0f layoutW=%.0f",
+        FBPDiag(@"verifiedBadge", @"attach superview %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) size=%.0f nameW=%.0f font=%.0f layoutW=%.0f layerOff=(%.0f,%.0f)",
                 NSStringFromClass([superview class]), NSStringFromClass([view class]),
                 CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
                 CGRectGetWidth(view.frame), CGRectGetHeight(view.frame),
-                badgeX, badgeY, size, endX - startX, source.fontSize, layoutWidth);
+                badgeX, badgeY, size, endX - startX, source.fontSize, layoutWidth,
+                source.textOffset.x, source.textOffset.y);
     }
 }
 
