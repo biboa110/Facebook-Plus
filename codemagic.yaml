@@ -26,10 +26,9 @@ workflows:
           git clone --quiet --recursive https://github.com/theos/theos.git "$THEOS"
       - name: Build .deb packages (no IPA)
         script: |
-          python3 build.py --no-ipa
+          python3 build.py --rootless --no-ipa
     artifacts:
-      - packages/Facebook-Plus-v*.deb
-      - packages/Facebook-Plus-v*.zip
+      - packages/Facebook-Plus-v*-rootless.deb
     publishing:
       email:
         recipients:
