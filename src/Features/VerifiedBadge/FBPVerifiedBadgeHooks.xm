@@ -245,6 +245,36 @@
 //     spacer for the stored name — a spacer without a badge is the
 //     broken state, so that badge is kept and repositioned on the
 //     next pass instead of swept.
+//   * Root cause 12 — badge too BIG and too LOW (build #17,
+//     screenshots 18:19 08/12/26). Position is now correct on every
+//     surface — one badge, right after the name, following text
+//     clear of it — but the user reports the badge looks bigger
+//     than Meta's real one and sits slightly low. Two causes:
+//     (a) the size rule was fontSize x 1.2, clamped 20-24pt, so a
+//     15pt post header wore a 20pt badge — taller than the name's
+//     cap height, so it read as oversized next to the text. Meta's
+//     real badge (see the user's "Hoàng Việt Hoàng" screenshots,
+//     18:10 08/12/26: small check right after the name with a small
+//     gap, on profile, posts and comments) is about 3/4 of the
+//     letter height. (b) the badge was centred on the line
+//     fragment's USED rect (ascender to descender), whose centre
+//     sits below the cap height's centre — and the `badgeY < 0`
+//     clamp then pushed it further down: for the comment the
+//     badge's ideal top was ~-6pt in superview coordinates
+//     (its view sits at y=-4), so the clamp to 0 left its centre
+//     ~6pt below the cap centre, which is what read as "low".
+//     Fixed: the badge side is now the name font size, clamped
+//     15-20pt (15pt post, 15pt comment, 17pt top bar, 20pt
+//     profile), and it is centred on the name's CAP HEIGHT
+//     (baseline minus capHeight/2, from the name font at the name
+//     range via locationForGlyphAtIndex), not on the line's used
+//     rect; the `badgeY < 0` clamp is relaxed to -6pt so a
+//     cap-centred badge whose top legitimately sits a few points
+//     above its host's top is not pushed down. The inline spacer
+//     is sized from the same size, so it shrinks with the badge
+//     (~23pt for a 15pt badge) and the overlay stays centred in
+//     it; the Settings self-test badge drops from 20pt to 16pt to
+//     match the new feed size.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -344,18 +374,20 @@ static UIColor *FBPVerifiedBadgeBlue(void) {
                            alpha:1.0];
 }
 
-// Badge side for a name rendered in `fontSize`: the check should
-// read at the same scale as the name, not a fixed 16pt — at 17pt
-// feed text 16pt looked small next to the name, and at the 24pt
-// profile name it looked smaller still. ~1.2x the font, clamped
-// to 20-24pt (20pt at 17pt feed/comment text, 24pt at the 24pt
-// profile name). The Settings self-test badge uses the same rule
-// (20pt, the feed size) so it matches what the feed shows.
+// Badge side for a name rendered in `fontSize`: Meta's real badge
+// is about 3/4 of the letter height, so the check should sit at
+// the name's own scale, not tower over it — the old rule (~1.2x
+// the font, clamped 20-24pt) made a 15pt post header wear a 20pt
+// badge, taller than the name's cap height, and the user called
+// it too big and too low (root cause 12). Now the side IS the
+// font size, clamped 15-20pt (15pt post, 15pt comment, 17pt top
+// bar, 20pt profile name). The Settings self-test badge uses
+// 16pt, the feed size, so it matches what the feed shows.
 static CGFloat FBPVerifiedBadgeSizeForFontSize(CGFloat fontSize) {
     if (fontSize <= 0) fontSize = 17.0;
-    CGFloat size = fontSize * 1.2;
-    if (size < 20.0) size = 20.0;
-    if (size > 24.0) size = 24.0;
+    CGFloat size = fontSize;
+    if (size < 15.0) size = 15.0;
+    if (size > 20.0) size = 20.0;
     return size;
 }
 
@@ -564,7 +596,7 @@ static NSAttributedString *FBPAttributedStringByEnsuringFontForNameRange(NSAttri
 static BOOL FBPNameGeometryInAttributedString(NSAttributedString *attr, NSRange nameRange,
                                               CGFloat layoutWidth, NSTextAlignment alignment,
                                               CGFloat *outStartX, CGFloat *outEndX,
-                                              CGFloat *outLineMidY) {
+                                              CGFloat *outLineMidY, CGFloat *outCapMidY) {
     if (!attr.length || nameRange.location == NSNotFound ||
         NSMaxRange(nameRange) > attr.length || layoutWidth < 20) return NO;
     NSMutableAttributedString *mutableAttr = [attr mutableCopy];
@@ -585,6 +617,19 @@ static BOOL FBPNameGeometryInAttributedString(NSAttributedString *attr, NSRange 
     [manager ensureLayoutForTextContainer:container];
     NSRange glyphRange = [manager glyphRangeForCharacterRange:nameRange actualCharacterRange:NULL];
     if (!glyphRange.length) return NO;
+    // Cap-height centre (root cause 12): the baseline of the name's
+    // first glyph minus half its cap height. locationForGlyphAtIndex
+    // returns the glyph's baseline origin, in container coordinates
+    // — the same frame as lineMidY, so callers use it the same way.
+    // Meta's badge is centred on the cap height, not on the whole
+    // line: the used rect's midY (ascender to descender) sits below
+    // the cap centre, which is what made the badge read as "low".
+    if (outCapMidY) {
+        UIFont *capFont = FBPFontAtIndex(attr, nameRange.location)
+            ?: [UIFont systemFontOfSize:17];
+        CGPoint glyphLoc = [manager locationForGlyphAtIndex:glyphRange.location];
+        *outCapMidY = glyphLoc.y - capFont.capHeight / 2.0;
+    }
     CGRect glyphRect = [manager boundingRectForGlyphRange:glyphRange inTextContainer:container];
     // If the name's glyphs span more than one line fragment, the
     // simulated layout WRAPPED the name (the container is narrower
@@ -795,19 +840,25 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
                                                          label.font ?: [UIFont systemFontOfSize:17]);
     NSTextAlignment alignment = FBPAlignmentInAttributedString(attr, nameRange, label.textAlignment);
     CGFloat layoutWidth = CGRectGetWidth(label.bounds);
-    CGFloat startX = 0, endX = 0, lineMidY = 0;
+    CGFloat startX = 0, endX = 0, lineMidY = 0, capMidY = 0;
     if (layoutWidth >= 20 &&
         FBPNameGeometryInAttributedString(attr, nameRange, layoutWidth, alignment,
-                                          &startX, &endX, &lineMidY)) {
+                                          &startX, &endX, &lineMidY, &capMidY)) {
         // The badge goes right after the name's glyphs, on the name's
         // own line — not at the end of the whole text, and not centred
         // on the whole (multi-line) label, which is what dropped the
         // comment badge onto the URL line. Its centre sits on the
-        // name line's centre, sized to the name's font.
+        // name's CAP-HEIGHT centre (root cause 12), not the line's
+        // centre, sized to the name's font.
         UIFont *nameFont = FBPFontAtIndex(attr, nameRange.location);
         CGFloat size = FBPVerifiedBadgeSizeForFontSize(nameFont ? nameFont.pointSize : 0);
-        CGFloat badgeY = lineMidY - size / 2.0;
-        if (badgeY < 0) badgeY = 0;
+        CGFloat badgeY = capMidY - size / 2.0;
+        // A cap-centred badge's top legitimately sits a few points
+        // above its host's top (the badge is taller than the cap
+        // height); only a wild placement is clamped, not any
+        // negative y — clamping to 0 is what pushed the badge down
+        // and made it read as "low" (root cause 12).
+        if (badgeY < -6.0) badgeY = -6.0;
         FBPAttachLabelBadge(label, CGPointMake(endX + 4.0, badgeY),
                             endX - startX, nameFont ? nameFont.pointSize : 0);
         return;
@@ -815,7 +866,7 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
     // Fallback for a label that has no laid-out width yet (text set
     // before first layout): measure the name with its own per-run
     // fonts — not one font for the whole prefix — and centre the
-    // badge on the FIRST line's height, not on the whole label:
+    // badge on the FIRST line's CAP HEIGHT, not on the whole label:
     // centring on a two-line label's height is what put the comment
     // badge on the URL line. If the label has no height yet either,
     // the next layout pass retries with the geometry path above.
@@ -831,8 +882,13 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
                                                  options:NSStringDrawingUsesLineFragmentOrigin
                                                  context:nil].size.width);
     }
-    CGFloat badgeY = (font.lineHeight - size) / 2.0;
-    if (badgeY < 0) badgeY = 0;
+    // Centre on the first line's CAP HEIGHT (root cause 12): the
+    // first line's baseline sits at font.ascender from the label's
+    // top, so the cap centre is ascender - capHeight/2. The old
+    // code centred on the first line's height, which sits below
+    // the cap centre. Same -6pt floor as the geometry path above.
+    CGFloat badgeY = font.ascender - font.capHeight / 2.0 - size / 2.0;
+    if (badgeY < -6.0) badgeY = -6.0;
     FBPAttachLabelBadge(label, CGPointMake(beforeW + nameW + 4.0, badgeY),
                         nameW, font.pointSize);
 }
@@ -1416,7 +1472,7 @@ static BOOL FBPInlineBadgeForMatch(UIView *view, NSString *target, FBPNameSource
     // The insertion: non-breaking spaces ONLY (root cause 11). The
     // spacer's total advance must be the badge width plus a small gap
     // on each side (4pt before, 4pt after), so the following word
-    // starts clear of the 20pt overlay. Non-breaking spaces are
+    // starts clear of the overlay. Non-breaking spaces are
     // glyphs both CoreText and TextKit measure the same way, so the
     // advance the fit check sees is the advance the screen shows —
     // unlike the attachment, whose real CoreText advance (~15pt) is
@@ -1575,9 +1631,9 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
         layoutWidth = CGRectGetWidth(source.owner.bounds);
         origin = [superview convertPoint:CGPointZero fromView:source.owner];
     }
-    CGFloat startX = 0, endX = 0, lineMidY = 0;
+    CGFloat startX = 0, endX = 0, lineMidY = 0, capMidY = 0;
     if (!FBPNameGeometryInAttributedString(source.attr, source.nameRange, layoutWidth, alignment,
-                                           &startX, &endX, &lineMidY)) return;
+                                           &startX, &endX, &lineMidY, &capMidY)) return;
     // A view cannot display a name far wider than itself. When the
     // measured name is much wider than the view, the match came from
     // an accessibility label on a control that merely DESCRIBES the
@@ -1591,8 +1647,16 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     if (endX - startX > CGRectGetWidth(view.bounds) * 1.5 + 8.0) return;
     CGFloat size = FBPVerifiedBadgeSizeForFontSize(source.fontSize);
     CGFloat badgeX = origin.x + endX + 4.0;
-    CGFloat badgeY = origin.y + lineMidY - size / 2.0;
-    if (badgeY < 0) badgeY = 0;
+    // Centre on the name's CAP HEIGHT (root cause 12), not the line's
+    // used-rect midY: the used rect spans ascender to descender, so
+    // its centre sits below the cap centre and the badge read as
+    // "low". A cap-centred badge's top legitimately sits a few points
+    // above its host's top (the comment's view sits at y=-4, so its
+    // ideal top is ~-6pt in superview coordinates); only a wild
+    // placement is clamped, not any negative y — clamping to 0 is
+    // what pushed the badge down.
+    CGFloat badgeY = origin.y + capMidY - size / 2.0;
+    if (badgeY < -6.0) badgeY = -6.0;
     // Inline first for mixed strings (a name followed by more text):
     // the badge goes INTO the string, so the following text reflows
     // to its right instead of being covered by an overlay.
@@ -1609,9 +1673,9 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     //     attachment's image is simply never drawn. So the inline
     //     insert is kept as a SPACER (it is what pushes the following
     //     text right), and the visible badge is drawn as an overlay
-    //     centred in its gap (root cause 11: the spacer is ~28pt wide
-    //     for a 20pt badge, so the badge sits ~4-5pt after the name's
-    //     end, not right after one space). The overlay
+    //     centred in its gap (root cause 11: the spacer is sized to
+    //     the badge plus 4pt on each side, so the badge sits ~4-5pt
+    //     after the name's end, not right after one space). The overlay
     //     reuses the same badge image, size and window-wide dedupe
     //     as the plain overlay below, so one occurrence never shows
     //     two badges. When the inline insert is stripped (toggle

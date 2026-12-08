@@ -562,7 +562,7 @@ static CGFloat FBPTitleFontSize(NSString *text, CGFloat availableWidth) {
                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
             if (savedName.length) {
                 UIImage *badgeImage = [UIImage fbp_symbolNamed:@"checkmark.seal.fill"
-                                                          size:20
+                                                          size:16
                                                         weight:UIImageSymbolWeightSemibold];
                 if (!badgeImage) badgeImage = [UIImage systemImageNamed:@"checkmark.seal.fill"];
                 if (badgeImage) {
