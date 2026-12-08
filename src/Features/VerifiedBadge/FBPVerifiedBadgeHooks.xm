@@ -101,7 +101,7 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
     badge.userInteractionEnabled = NO;
     badge.accessibilityLabel = @"Fake verified badge (local only)";
     [label addSubview:badge];
-    FBPTraceFire(@"verifiedBadge.attached");
+    FBPTraceFire("verifiedBadge.attached");
 }
 
 %group FBPVerifiedBadge
