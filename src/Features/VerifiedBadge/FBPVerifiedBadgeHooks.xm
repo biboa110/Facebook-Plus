@@ -205,6 +205,46 @@
 //     this overlay too, because its host is no longer wanted by any
 //     kept match. The attach log now says "inline+overlay" for this
 //     route and "superview" for the plain overlay.
+//   * Root cause 11 — the inline spacer is SHORTER than the badge.
+//     Build #15 log (exported 15:55 08/12/26) proves the hybrid fires:
+//     "attach inline+overlay ... badge=(110,0) size=20 nameW=106
+//     font=15" for the post header and "badge=(95,0) ... nameW=92
+//     font=13" for the comment. But the 15:55 screenshots show the
+//     badge ON the following word: post header "Phung The Anh
+//     [✓]đã cập nhật..." and comment "Phung The Anh [✓]1 ngày".
+//     Pixel-measured on the 15:55 post-detail shot (1290px wide =
+//     430pt): the name ends at 202.7pt on screen, the next word "đ"
+//     starts at 226.3pt — only 23.6pt after the name end. The spacer
+//     was meant to advance ~4pt (NBSP) + 20pt (attachment) + ~4pt
+//     (the original space) = ~28pt, but it only advanced ~23.6pt:
+//     the NSTextAttachment's real advance under CoreText is ~15pt,
+//     not the 20pt its bounds claim (the fit check uses TextKit,
+//     which measures the full 20pt, so it never noticed). The overlay
+//     sits at name-end + ~4pt and is 20pt wide, so its right edge
+//     lands on the first ~1pt of "đ" and visually touches it, and
+//     the comment's "1" the same way. Fixed: the spacer is now ONLY
+//     non-breaking spaces — glyphs CoreText and TextKit measure
+//     identically — sized so its total advance is the badge width
+//     plus 4pt on each side (~28pt for a 20pt badge), and the overlay
+//     is centred in that advance, so the following word starts clear
+//     of the badge. The attachment is dropped entirely (its advance
+//     under CoreText is not trustworthy). A spacer left by an older
+//     build is measured and upgraded to the new one on the next pass.
+//     The attach log now also carries the spacer advance
+//     ("spacer=...") so the next log proves the space reserved, not
+//     just the badge point.
+//   * Root cause 11b — a spacer without its badge. The same 15:55
+//     screenshots show the profile-feed header with the gap but NO
+//     badge, while the log proves "attach inline+overlay" fired for
+//     that 286pt-wide occurrence twice. The spacer lives in the
+//     string (it survives its badge being removed); the overlay is a
+//     plain subview that the stale sweep can delete on a pass where
+//     its host transiently is not wanted (cell re-layout / reuse),
+//     leaving the bare gap behind. Fixed: the sweep now never removes
+//     a badge whose host still has a direct child carrying the inline
+//     spacer for the stored name — a spacer without a badge is the
+//     broken state, so that badge is kept and repositioned on the
+//     next pass instead of swept.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -230,8 +270,10 @@
 // headers) get the badge inline as a text attachment, so the
 // following text reflows to its right; since root cause 10, that
 // attachment is only a SPACER (CoreText never paints it), and the
-// visible check is an overlay drawn in the spacer's gap, so the
-// following text is neither covered nor left with an empty hole.
+// visible check is an overlay drawn in the spacer's gap; since root
+// cause 11 the spacer is non-breaking spaces sized to the badge
+// plus 4pt on each side, with the overlay centred in it, so the
+// following text starts clear of the badge instead of under it.
 // The overlay only covers the next word when no settable attributed
 // string is found for that view, or when the inline string would wrap
 // a single-line header that cannot be widened. An exact string (top
@@ -1113,31 +1155,14 @@ static BOOL FBPResolveNameSource(UIView *view, NSString *target, FBPNameSource *
 #pragma mark - Inline badge (NSTextAttachment)
 
 /// Marker attribute identifying the runs this tweak inserted inline
-/// (the non-breaking space and the attachment character right after
-/// the name). It is how a later scan pass knows the badge is already
-/// there (so it never inserts a second one), and how the toggle-off
-/// cleanup finds the runs to strip.
+/// (the non-breaking-space run right after the name). It is how a
+/// later scan pass knows the badge is already there (so it never
+/// inserts a second one), and how the toggle-off cleanup finds the
+/// runs to strip.
 static NSString * const kFBPInlineBadgeAttribute = @"FBPVerifiedBadgeInline";
 
-/// The blue check as an inline text attachment, sized `size` and
-/// centred on the name font's cap height: the image's centre sits at
-/// capHeight/2 above the baseline, so it reads at the same height as
-/// the name's letters instead of sitting on the baseline or floating
-/// above it.
-static NSTextAttachment *FBPVerifiedBadgeAttachment(CGFloat size, UIFont *nameFont) {
-    UIImage *symbol = [UIImage systemImageNamed:@"checkmark.seal.fill"];
-    if (!symbol) return nil;
-    UIImage *tinted = [symbol imageWithTintColor:FBPVerifiedBadgeBlue()];
-    if (!tinted) return nil;
-    NSTextAttachment *attachment = [[NSTextAttachment alloc] init];
-    attachment.image = tinted;
-    CGFloat capHeight = nameFont ? nameFont.capHeight : 10.0;
-    attachment.bounds = CGRectMake(0, (capHeight - size) / 2.0, size, size);
-    return attachment;
-}
-
 /// Deletes every run carrying the inline-badge marker from
-/// `mutableAttr` (the gap space and the attachment character).
+/// `mutableAttr` (the spacer's non-breaking spaces).
 static void FBPStripInlineBadgeRuns(NSMutableAttributedString *mutableAttr) {
     if (!mutableAttr.length) return;
     NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
@@ -1152,16 +1177,41 @@ static void FBPStripInlineBadgeRuns(NSMutableAttributedString *mutableAttr) {
     }
 }
 
-/// YES when the string already carries this tweak's inline badge right
-/// after `nameRange`: a non-breaking space and then the attachment
-/// character (U+FFFC), both carrying the marker attribute.
+/// YES when the string already carries this tweak's inline spacer
+/// right after `nameRange`: a run of non-breaking spaces carrying the
+/// marker attribute, starting immediately after the name.
+/// (Root cause 11: the spacer used to be a non-breaking space plus an
+/// NSTextAttachment character (U+FFFC); the attachment's real advance
+/// under CoreText is ~15pt, not the 20pt its bounds claim, so the
+/// spacer came up ~4pt short and the badge covered the next word.
+/// The spacer is now non-breaking spaces only, whose advance CoreText
+/// and TextKit agree on.)
 static BOOL FBPStringHasInlineBadgeAfterName(NSAttributedString *attr, NSRange nameRange) {
     NSUInteger end = NSMaxRange(nameRange);
-    if (end + 1 >= attr.length) return NO;
+    if (end >= attr.length) return NO;
     if ([attr.string characterAtIndex:end] != 0x00A0) return NO;
-    if ([attr.string characterAtIndex:end + 1] != 0xFFFC) return NO;
-    id marker = [attr attribute:kFBPInlineBadgeAttribute atIndex:end + 1 effectiveRange:NULL];
+    id marker = [attr attribute:kFBPInlineBadgeAttribute atIndex:end effectiveRange:NULL];
     return marker != nil;
+}
+
+/// The measured advance of the inline spacer run right after
+/// `nameRange` in `attr` (0 when there is none): the width of the
+/// marker run starting immediately after the name, measured with
+/// TextKit. Used to centre the overlay in the spacer that is
+/// actually in the string (which may be an older build's spacer),
+/// and to decide whether an already-inline spacer needs upgrading.
+static CGFloat FBPInlineSpacerAdvance(NSAttributedString *attr, NSRange nameRange) {
+    NSUInteger end = NSMaxRange(nameRange);
+    if (end >= attr.length) return 0;
+    NSRange run;
+    id marker = [attr attribute:kFBPInlineBadgeAttribute atIndex:end effectiveRange:&run];
+    if (!marker) return 0;
+    if (NSMaxRange(run) > attr.length) return 0;
+    NSAttributedString *spacer = [attr attributedSubstringFromRange:run];
+    CGSize size = [spacer boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+                                        options:NSStringDrawingUsesLineFragmentOrigin
+                                        context:nil].size;
+    return ceil(size.width);
 }
 
 /// How many line fragments `attr` needs in a `width`-wide container.
@@ -1317,23 +1367,30 @@ static NSAttributedString *FBPInlineHolderGetString(FBPInlineHolder *holder) {
 }
 
 /// Inserts the badge INLINE into the matched view's attributed string
-/// (a non-breaking space plus a checkmark text attachment right after
-/// the name), so the following text reflows to the right of the badge
-/// instead of being covered by an overlay. Only for "mixed" strings —
-/// a name followed by more text on the same line (a post header, a
-/// comment header). An exact string (top bar, profile name) keeps the
-/// overlay, which is already correct there and has nothing after the
-/// name to cover. Returns YES when the badge is inline (inserted just
-/// now, or already there). On any failure returns NO and the caller
-/// falls back to the overlay. `layoutWidth` is the text's layout
-/// container width from the overlay geometry (the layer's frame, or
-/// the owner's bounds).
-/// NOTE (root cause 10): the attachment is only a SPACER — CoreText
-/// never paints its image, so the gap it reserves stays empty. The
-/// caller draws the visible badge as an overlay in that gap, at the
-/// name's end plus the non-breaking space's width.
+/// (a run of non-breaking spaces right after the name), so the
+/// following text reflows to the right of the badge instead of being
+/// covered by an overlay. Only for "mixed" strings — a name followed
+/// by more text on the same line (a post header, a comment header).
+/// An exact string (top bar, profile name) keeps the overlay, which
+/// is already correct there and has nothing after the name to cover.
+/// Returns YES when the badge is inline (inserted just now, or
+/// already there). On any failure returns NO and the caller falls
+/// back to the overlay. `layoutWidth` is the text's layout container
+/// width from the overlay geometry (the layer's frame, or the owner's
+/// bounds). On success, `*outSpacerAdvance` (when non-NULL) is the
+/// advance of the spacer that is actually in the string, so the
+/// caller can centre the overlay in it.
+/// NOTE (root cause 10, revised by root cause 11): the inline insert
+/// is only a SPACER — CoreText never paints an NSTextAttachment
+/// image, so the caller draws the visible badge as an overlay in the
+/// spacer's gap. The spacer is non-breaking spaces only: the
+/// attachment's real advance under CoreText is ~15pt, not its 20pt
+/// bounds, so it came up ~4pt short and the badge covered the next
+/// word. Non-breaking spaces are glyphs CoreText and TextKit measure
+/// identically, so the advance the fit check sees is the advance the
+/// screen shows.
 static BOOL FBPInlineBadgeForMatch(UIView *view, NSString *target, FBPNameSource *source,
-                                   CGFloat layoutWidth) {
+                                   CGFloat layoutWidth, CGFloat *outSpacerAdvance) {
     FBPInlineHolder holder;
     if (!FBPFindInlineHolder(view, target, &holder)) return NO;
     NSAttributedString *current = holder.attr;
@@ -1356,25 +1413,35 @@ static BOOL FBPInlineBadgeForMatch(UIView *view, NSString *target, FBPNameSource
         ?: (source->fontSize > 0 ? [UIFont boldSystemFontOfSize:source->fontSize]
                                  : [UIFont boldSystemFontOfSize:17]);
     CGFloat size = FBPVerifiedBadgeSizeForFontSize(nameFont.pointSize);
-    NSTextAttachment *attachment = FBPVerifiedBadgeAttachment(size, nameFont);
-    if (!attachment) return NO;
-    // The insertion: a non-breaking space (so the badge never wraps
-    // away from the name) plus the badge. The original space after
-    // the name is still there, so the next word keeps its gap too.
-    NSMutableAttributedString *insertion = [[NSMutableAttributedString alloc] init];
-    NSAttributedString *gap = [[NSAttributedString alloc]
+    // The insertion: non-breaking spaces ONLY (root cause 11). The
+    // spacer's total advance must be the badge width plus a small gap
+    // on each side (4pt before, 4pt after), so the following word
+    // starts clear of the 20pt overlay. Non-breaking spaces are
+    // glyphs both CoreText and TextKit measure the same way, so the
+    // advance the fit check sees is the advance the screen shows —
+    // unlike the attachment, whose real CoreText advance (~15pt) is
+    // ~5pt short of its 20pt bounds. The original space after the
+    // name is still there, so the next word keeps its gap too.
+    NSAttributedString *oneNBSP = [[NSAttributedString alloc]
         initWithString:@"\u00A0"
+            attributes:@{ NSFontAttributeName : nameFont }];
+    CGFloat nbspW = [oneNBSP boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+                                           options:NSStringDrawingUsesLineFragmentOrigin
+                                           context:nil].size.width;
+    if (nbspW <= 0) nbspW = nameFont.pointSize * 0.25;
+    CGFloat wantedAdvance = size + 8.0;
+    NSInteger nbspCount = (NSInteger)ceil(wantedAdvance / nbspW);
+    if (nbspCount < 1) nbspCount = 1;
+    NSMutableString *spacerString = [NSMutableString stringWithCapacity:(NSUInteger)nbspCount];
+    for (NSInteger i = 0; i < nbspCount; i++) [spacerString appendString:@"\u00A0"];
+    NSAttributedString *insertion = [[NSAttributedString alloc]
+        initWithString:spacerString
             attributes:@{ NSFontAttributeName : nameFont,
                           kFBPInlineBadgeAttribute : @YES }];
-    [insertion appendAttributedString:gap];
-    NSAttributedString *attachmentString = [NSAttributedString attributedStringWithAttachment:attachment];
-    NSMutableAttributedString *attachmentMutable = [attachmentString mutableCopy];
-    [attachmentMutable addAttribute:kFBPInlineBadgeAttribute value:@YES
-                              range:NSMakeRange(0, attachmentMutable.length)];
-    [insertion appendAttributedString:attachmentMutable];
-    CGFloat insertedAdvance = ceil([gap boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
-                                                      options:NSStringDrawingUsesLineFragmentOrigin
-                                                      context:nil].size.width) + size;
+    CGFloat insertedAdvance = ceil([insertion boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+                                                            options:NSStringDrawingUsesLineFragmentOrigin
+                                                            context:nil].size.width);
+    if (outSpacerAdvance) *outSpacerAdvance = insertedAdvance;
     NSMutableAttributedString *modified = [working mutableCopy];
     [modified insertAttributedString:insertion atIndex:NSMaxRange(nameRange)];
     // Fit: the badge must not push a single-line header onto a second
@@ -1406,14 +1473,30 @@ static BOOL FBPInlineBadgeForMatch(UIView *view, NSString *target, FBPNameSource
         if (afterLines > beforeLines) {
             // Already inline and still wrapping (the frame was reset
             // by a re-layout): leave the inline badge alone rather
-            // than stacking an overlay on top of it.
-            if (wasInline) return YES;
+            // than stacking an overlay on top of it. The overlay is
+            // centred in the spacer that is actually there.
+            if (wasInline) {
+                if (outSpacerAdvance) *outSpacerAdvance = FBPInlineSpacerAdvance(current, nameRange);
+                return YES;
+            }
             return NO;
         }
     }
-    if (wasInline) return YES; // already inline and it fits: nothing to set.
+    if (wasInline) {
+        // Already inline: keep the existing spacer when its advance
+        // already matches the new one (steady state — no redundant
+        // set, no re-render). When it does not (a spacer left by an
+        // older build, e.g. the NBSP+attachment spacer whose real
+        // CoreText advance is ~4pt short), fall through and install
+        // the new spacer instead.
+        CGFloat existingAdvance = FBPInlineSpacerAdvance(current, nameRange);
+        if (fabs(existingAdvance - insertedAdvance) <= 1.0) {
+            if (outSpacerAdvance) *outSpacerAdvance = existingAdvance;
+            return YES;
+        }
+    }
     FBPInlineHolderSetString(&holder, modified);
-    // Verify by reading back: the attachment must be right after the name.
+    // Verify by reading back: the spacer must be right after the name.
     // A holder that silently drops the set (a component re-rendering
     // from its model) fails here, and the caller falls back to the overlay.
     NSAttributedString *readBack = FBPInlineHolderGetString(&holder);
@@ -1526,26 +1609,31 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     //     attachment's image is simply never drawn. So the inline
     //     insert is kept as a SPACER (it is what pushes the following
     //     text right), and the visible badge is drawn as an overlay
-    //     exactly in its gap: right after the name's end plus the
-    //     non-breaking space the insert placed there. The overlay
+    //     centred in its gap (root cause 11: the spacer is ~28pt wide
+    //     for a 20pt badge, so the badge sits ~4-5pt after the name's
+    //     end, not right after one space). The overlay
     //     reuses the same badge image, size and window-wide dedupe
     //     as the plain overlay below, so one occurrence never shows
     //     two badges. When the inline insert is stripped (toggle
     //     off), the scan's cleanup sweep removes this overlay too,
     //     because its host is no longer wanted by any kept match.
-    BOOL inlineDone = FBPInlineBadgeForMatch(view, target, &source, layoutWidth);
+    CGFloat spacerAdvance = 0;
+    BOOL inlineDone = FBPInlineBadgeForMatch(view, target, &source, layoutWidth, &spacerAdvance);
     CGPoint badgePoint;
     if (inlineDone) {
-        UIFont *nameFont = FBPFontAtIndex(source.attr, source.nameRange.location)
-            ?: (source.fontSize > 0 ? [UIFont boldSystemFontOfSize:source.fontSize]
-                                    : [UIFont boldSystemFontOfSize:17]);
-        NSAttributedString *gapAttr = [[NSAttributedString alloc]
-            initWithString:@"\u00A0"
-                attributes:@{ NSFontAttributeName : nameFont }];
-        CGFloat gapW = ceil([gapAttr boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
-                                                   options:NSStringDrawingUsesLineFragmentOrigin
-                                                   context:nil].size.width);
-        badgePoint = CGPointMake(origin.x + endX + gapW, badgeY);
+        // Centre the badge in the spacer's advance (root cause 11):
+        // the spacer starts at the name's end and is `spacerAdvance`
+        // wide, so the badge starts half the leftover on each side.
+        // The old code put it right after one non-breaking space,
+        // but the spacer is ~28pt wide and the badge only 20pt, so
+        // the next word starts ~28pt after the name end — putting
+        // the badge at name-end + ~4pt left its right edge on the
+        // first ~1pt of the next word.
+        CGFloat gapBefore = (spacerAdvance - size) / 2.0;
+        if (gapBefore < 2.0) gapBefore = 2.0;
+        CGFloat maxGapBefore = spacerAdvance - size - 2.0;
+        if (maxGapBefore > 2.0 && gapBefore > maxGapBefore) gapBefore = maxGapBefore;
+        badgePoint = CGPointMake(origin.x + endX + gapBefore, badgeY);
     } else {
         badgePoint = CGPointMake(badgeX, badgeY);
     }
@@ -1597,11 +1685,11 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
         // "superview" is the plain overlay (exact strings, or the
         // inline insert failed).
         NSString *route = inlineDone ? @"inline+overlay" : @"superview";
-        FBPDiag(@"verifiedBadge", @"attach %@ %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) size=%.0f nameW=%.0f font=%.0f layoutW=%.0f layerOff=(%.0f,%.0f)",
+        FBPDiag(@"verifiedBadge", @"attach %@ %@ view=%@ frame=(%.0f,%.0f,%.0f,%.0f) badge=(%.0f,%.0f) size=%.0f spacer=%.0f nameW=%.0f font=%.0f layoutW=%.0f layerOff=(%.0f,%.0f)",
                 route, NSStringFromClass([superview class]), NSStringFromClass([view class]),
                 CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
                 CGRectGetWidth(view.frame), CGRectGetHeight(view.frame),
-                badgePoint.x, badgePoint.y, size, endX - startX, source.fontSize, layoutWidth,
+                badgePoint.x, badgePoint.y, size, inlineDone ? spacerAdvance : 0, endX - startX, source.fontSize, layoutWidth,
                 source.textOffset.x, source.textOffset.y);
     }
 }
@@ -1617,6 +1705,26 @@ static UIWindow *FBPVerifiedBadgeKeyWindow(void) {
         }
     }
     return nil;
+}
+
+/// YES when a direct child of `host` still carries this tweak's inline
+/// spacer right after `target` in its settable string. The spacer
+/// lives in the string, so it survives its overlay badge being
+/// removed — a spacer without a badge is the bare-gap state (root
+/// cause 11b). Only direct children are checked: a badge's host IS
+/// the matched view's superview, so the view that owns the spacer is
+/// one of its direct children.
+static BOOL FBPHostHasInlineSpacer(UIView *host, NSString *target) {
+    if (!host || !target) return NO;
+    for (UIView *child in host.subviews) {
+        if (child.tag == kFBPVerifiedBadgeTag) continue;
+        FBPInlineHolder holder;
+        if (!FBPFindInlineHolder(child, target, &holder)) continue;
+        NSRange nameRange;
+        if (!FBPNameRangeInString(holder.attr.string, target, &nameRange)) continue;
+        if (FBPStringHasInlineBadgeAfterName(holder.attr, nameRange)) return YES;
+    }
+    return NO;
 }
 
 /// One full pass over the key window. Collects matching views first and
@@ -1755,7 +1863,17 @@ static void FBPScanWindowForVerifiedBadge(void) {
     // Only hosts actually match-checked on this pass are in badgeHosts now,
     // so a host the pass never reached keeps its badge.
     for (UIView *host in badgeHosts) {
-        if (![wantedHosts containsObject:host]) FBPRemoveVerifiedBadgeFromView(host);
+        if ([wantedHosts containsObject:host]) continue;
+        // Root cause 11b: never sweep a badge whose host still
+        // carries the inline spacer — the spacer is the string's own
+        // record that this occurrence is badged, and removing the
+        // badge while the spacer stays leaves a bare gap with no
+        // check (build #15, profile-feed header). The badge is kept
+        // and repositioned on the next attach pass instead. The
+        // toggle-off cleanup pass (target == nil) is exempt: it
+        // strips the spacers first, so this guard cannot block it.
+        if (target && FBPHostHasInlineSpacer(host, storedName)) continue;
+        FBPRemoveVerifiedBadgeFromView(host);
     }
 
     // Diagnostics: what this pass actually saw. The attach lines above say
