@@ -799,6 +799,18 @@ static NSDictionary *FBPCacheScheduleRow(void) {
     return row;
 }
 
+/// Localised string for a fake-verified row, with a literal Vietnamese
+/// fallback. The .deb bundle does contain these keys in Base and vi
+/// Localizable.strings, but on-device FBPL() has been seen returning the
+/// raw key itself for exactly these new keys, so a key returned unchanged
+/// means the lookup failed and the literal is shown instead. Only the
+/// fake-verified rows/footer/prompt use this; every other row keeps FBPL().
+static NSString *FBPVerifiedBadgeLocalizedString(NSString *key, NSString *fallback) {
+    NSString *value = FBPL(key);
+    if (value.length && ![value isEqualToString:key]) return value;
+    return fallback;
+}
+
 // The fake verified badge's display name. Shows the stored name as its
 // trailing value (or "Not set" when empty); tapping it opens a prompt to
 // type the name exactly as Facebook shows it (see
@@ -806,13 +818,15 @@ static NSDictionary *FBPCacheScheduleRow(void) {
 // it cannot invite a change that does nothing.
 static NSDictionary *FBPVerifiedBadgeNameRow(void) {
     NSMutableDictionary *row =
-        [FBPActionRow(kActionFakeVerifiedName, FBPL(@"row.fakeverifiedname.title"),
-                      FBPL(@"row.fakeverifiedname.desc"), @"checkmark.seal.fill", NO) mutableCopy];
+        [FBPActionRow(kActionFakeVerifiedName,
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedname.title", @"Tên xác minh"),
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedname.desc", @"Tên hiển thị chính xác mà huy hiệu khớp theo."),
+                      @"checkmark.seal.fill", NO) mutableCopy];
 
     NSString *name = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedName];
     name = [name stringByTrimmingCharactersInSet:
                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    row[kRowValue] = name.length ? name : FBPL(@"row.fakeverifiedname.notset");
+    row[kRowValue] = name.length ? name : FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedname.notset", @"Chưa đặt");
 
     if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) row[kRowDisabled] = @YES;
     return row;
@@ -901,8 +915,8 @@ static NSArray<NSDictionary *> *FBPCategoryCatalog(void) {
                 FBPSwitchRow(FBPKeyGlassTabBar, FBPL(@"row.glasstabbar.title"), FBPL(@"row.glasstabbar.desc"), @"circle.hexagongrid"),
                 FBPSwitchRow(FBPKeyDisableHDR, FBPL(@"row.disablehdr.title"), FBPL(@"row.disablehdr.desc"), @"sun.max"),
             ]),
-            FBPSection(FBPL(@"footer.fakeverified"), @[
-                FBPSwitchRow(FBPKeyFakeVerifiedBadge, FBPL(@"row.fakeverified.title"), FBPL(@"row.fakeverified.desc"), @"checkmark.seal.fill"),
+            FBPSection(FBPVerifiedBadgeLocalizedString(@"footer.fakeverified", @"Chỉ hiện trên máy này, để cho đẹp. Đây không phải xác minh của Meta và người khác không thấy."), @[
+                FBPSwitchRow(FBPKeyFakeVerifiedBadge, FBPVerifiedBadgeLocalizedString(@"row.fakeverified.title", @"Huy hiệu xác minh giả"), FBPVerifiedBadgeLocalizedString(@"row.fakeverified.desc", @"Hiện dấu tích xanh bên cạnh tên hiển thị của bạn trên bài đăng và bình luận của bạn. Chỉ hiện trên máy này."), @"checkmark.seal.fill"),
                 FBPVerifiedBadgeNameRow(),
             ]),
             FBPSection(nil, @[
@@ -1119,12 +1133,12 @@ static NSArray<NSDictionary *> *FBPCategories(void) {
 // disables the badge until a name is entered again.
 - (void)presentFakeVerifiedNamePrompt {
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:FBPL(@"row.fakeverifiedname.title")
-                         message:FBPL(@"alert.fakeverifiedname.message")
+        alertControllerWithTitle:FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedname.title", @"Tên xác minh")
+                         message:FBPVerifiedBadgeLocalizedString(@"alert.fakeverifiedname.message", @"Nhập tên hiển thị của bạn đúng như Facebook đang hiện — cùng chính tả, dấu và khoảng trắng. Huy hiệu chỉ hiện bên cạnh đúng tên đó.")
                   preferredStyle:UIAlertControllerStyleAlert];
 
     [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
-        textField.placeholder = FBPL(@"alert.fakeverifiedname.placeholder");
+        textField.placeholder = FBPVerifiedBadgeLocalizedString(@"alert.fakeverifiedname.placeholder", @"Tên hiển thị của bạn");
         textField.text = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedName];
         textField.clearButtonMode = UITextFieldViewModeWhileEditing;
         textField.autocapitalizationType = UITextAutocapitalizationTypeWords;

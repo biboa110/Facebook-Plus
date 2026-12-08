@@ -7,11 +7,16 @@
 // nothing is sent to Facebook, no account state changes, and nobody on
 // another device sees it.
 //
+// Facebook usually renders author names via attributedText, so the hook
+// checks label.attributedText.string as well as label.text; a label whose
+// text is nil/empty but whose attributed string equals the stored name
+// still gets the badge.
+//
 // Honest limitation: Facebook renders author names via ComponentKit and
 // there is no stable author-label class to hook, so this is a best-effort
 // name-label heuristic — a UILabel whose text equals the stored name
-// exactly. It may miss names rendered as attributed text in a custom view,
-// and it needs the exact display name (case, accents and spacing) to match.
+// exactly. It may miss names rendered in a custom view, and it needs the
+// exact display name (case, accents and spacing) to match.
 // If it does not show, check the name first, then relaunch Facebook.
 
 #import "FBPlus.h"
@@ -41,6 +46,16 @@ static NSString *FBPVerifiedBadgeTargetName(void) {
     return name.length ? name : nil;
 }
 
+/// The plain string this label displays. Facebook author/profile names
+/// are usually set via attributedText, in which case label.text is
+/// nil/empty and checking it alone never matches. Prefer the attributed
+/// string when present, otherwise fall back to plain text.
+static NSString *FBPVerifiedBadgeLabelText(UILabel *label) {
+    NSString *attributed = label.attributedText.string;
+    if (attributed.length) return attributed;
+    return label.text;
+}
+
 /// YES when this label lives inside the tweak's own settings UI, which must
 /// never get a badge (its rows show the stored name as a trailing value).
 static BOOL FBPLabelIsInOwnSettings(UILabel *label) {
@@ -66,7 +81,7 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
         FBPRemoveVerifiedBadgeFromLabel(label);
         return;
     }
-    NSString *text = label.text;
+    NSString *text = FBPVerifiedBadgeLabelText(label);
     if (!text || text.length > 100 || ![text isEqualToString:targetName]) {
         FBPRemoveVerifiedBadgeFromLabel(label);
         return;
@@ -76,11 +91,35 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
         return;
     }
 
+    // The badge sits just right of the rendered text, so it must not be
+    // clipped by the label itself: a badge past the label's right edge
+    // (common for centred profile names) would otherwise be cut off.
+    label.clipsToBounds = NO;
+
     // Place the badge just right of the rendered text, vertically centred.
+    // The text does not always start at x=0: for centred text it starts at
+    // (labelWidth - textWidth) / 2, for right-aligned at
+    // labelWidth - textWidth. Measure with the attributed font when one is
+    // set, otherwise the label font.
     UIFont *font = label.font ?: [UIFont systemFontOfSize:17];
+    if (label.attributedText.length) {
+        UIFont *attrFont = [label.attributedText attribute:NSFontAttributeName
+                                                   atIndex:0
+                                            effectiveRange:NULL];
+        if (attrFont) font = attrFont;
+    }
     CGFloat textWidth = [text sizeWithAttributes:@{ NSFontAttributeName : font }].width;
+    CGFloat labelWidth = CGRectGetWidth(label.bounds);
+    CGFloat originX = 0;
+    if (label.textAlignment == NSTextAlignmentCenter) {
+        originX = (labelWidth - textWidth) / 2.0;
+        if (originX < 0) originX = 0;
+    } else if (label.textAlignment == NSTextAlignmentRight) {
+        originX = labelWidth - textWidth;
+        if (originX < 0) originX = 0;
+    }
     CGFloat badgeSize = 16.0;
-    CGFloat badgeX = textWidth + 4.0;
+    CGFloat badgeX = originX + textWidth + 4.0;
     CGFloat badgeY = (CGRectGetHeight(label.bounds) - badgeSize) / 2.0;
     if (badgeY < 0) badgeY = 0;
 
@@ -109,6 +148,11 @@ static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
 %hook UILabel
 
 - (void)setText:(NSString *)text {
+    %orig;
+    FBPApplyVerifiedBadgeToLabel(self);
+}
+
+- (void)setAttributedText:(NSAttributedString *)attributedText {
     %orig;
     FBPApplyVerifiedBadgeToLabel(self);
 }
