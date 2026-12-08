@@ -38,6 +38,21 @@
 //   * Root cause 4 — the stale sweep deleted badges on hosts the pass
 //     never actually checked (cap / zero frame). Fixed: only hosts
 //     match-checked and failed on this pass are swept.
+//   * Root cause 5 — the window scan itself never ran (build #6, log
+//     exported 12:04 08/12/26): every pass logged
+//     "scan visited=1 matches=0". The scan loop pops the key window
+//     first, and a UIWindow's .window property is nil (a window is not
+//     contained in a window), so the `if (!view.window) continue;`
+//     guard skipped the root window AND, because the continue jumps
+//     past the descend loop at the bottom, never pushed its subviews —
+//     the stack emptied after one view. The UILabel fast path still
+//     worked (nav title, Settings self-test), which is why the user
+//     saw the badge there and nowhere else. Fixed: the detached-view
+//     guard now exempts the root window itself
+//     (`view != window && !view.window`). The other two `continue`s
+//     in the loop are intentional prunes, not the same bug: a badge
+//     view has no subviews, and a tweak-settings subtree can never
+//     contain a Facebook name view.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -488,7 +503,17 @@ static void FBPScanWindowForVerifiedBadge(void) {
         // Facebook's FBProfile/FBPost/FBPage views all contain "FBP" and
         // the old check pruned their entire subtrees from the scan.
         if (FBPClassIsTweakClass(NSStringFromClass([view class]))) continue;
-        if (!view.window) continue;
+        // A view not in any window has nothing on screen — except the
+        // root window itself: a UIWindow's .window is nil (a window is
+        // not contained in a window), so gating on !view.window alone
+        // prunes the whole tree at the first pop and the scan visits
+        // exactly 1 view (build #6 log: "scan visited=1 matches=0").
+        // Every `continue` above also skips the descend loop below, so
+        // they must stay intentional prunes only: a badge has no
+        // subviews, and a tweak-settings subtree never holds Facebook
+        // content. This guard is the only one that must let the root
+        // through, because the root IS the tree.
+        if (view != window && !view.window) continue;
 
         if (!target) {
             // Cleanup-only pass: no matching, just sweep stale badges below.
