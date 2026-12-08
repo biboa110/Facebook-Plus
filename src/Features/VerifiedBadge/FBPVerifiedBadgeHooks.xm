@@ -150,7 +150,42 @@
 //     not just host-plus-two-ancestors; (vi) never lets the
 //     simulated layout wrap the name — a wrapped name's union
 //     rect ends at the first line, not at the name's end.
-//   * Diagnostics: FBPTraceFire fires once per call site per launch, so
+//   * Root cause 9 — the badge is an OVERLAY, and the measurement was
+//     already right (build #12, screenshots + log exported 14:49
+//     08/12/26). Pixel-measured from the screenshots (screen 430pt
+//     wide): top bar name 119pt on screen vs log nameW=121 font=17;
+//     post header name 104pt vs log nameW=106 font=15; comment name
+//     91pt vs log nameW=92 font=13; profile 170pt vs log nameW=170
+//     font=24. Every surface matches its log within ~2pt. The parent
+//     task's expectation for this round (post header font≈17 bold,
+//     nameW≈118-125) was checked against the screenshots and is
+//     WRONG: it mistakes the nav-title font (17pt) for the feed
+//     header font (15pt semibold) and the comment font (13pt
+//     semibold). Forcing font 17 would move the post-header badge
+//     ~15pt RIGHT, onto "cập nhật", instead of fixing anything — so
+//     the font source is NOT changed here. The real defect: the
+//     badge is placed correctly at name-end + ~5pt, but it is drawn
+//     ON TOP of the flowing text, so it covers the next ~15pt of it:
+//     "đã" in the post header ("Phung The Anh đ[✓]cập nhật...") and
+//     "· 1 n" in the comment ("Phung The Anh · [✓]gày · Tác giả").
+//     The top bar and profile look right only because nothing follows
+//     the name on those lines. No overlay x-offset can fix this: the
+//     following word starts ~5pt after the name, and the badge is
+//     20pt wide. Fixed: for "mixed" strings — a name followed by
+//     more text on the same line — the badge is inserted INLINE as
+//     an NSTextAttachment in the view's own attributed string, so
+//     TextKit reflows the following text to the right of it, exactly
+//     like Meta's real badge. The LEM experiment in the same 14:49
+//     log already proved this works on these exact views (Dec 7
+//     22:44): FBRichTextComponentView:mixed/330x40/get=1/set=1 and
+//     exact/121x22/get=1/set=1, inline=2 overlay=0. Exact strings
+//     (top bar, profile name) keep the overlay, which is already
+//     correct there. The overlay remains the fallback whenever no
+//     settable string is found, or the inline string would wrap a
+//     single-line header (a comment header is one 19pt line in a
+//     197pt view: widening the view first keeps it on one line
+//     instead of clipping "Tác giả").
+  * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
 //     Attach lines now also carry the measured name width, the font
@@ -168,25 +203,27 @@
 //      -didMoveToWindow, and UIViewController -viewDidAppear:,
 //      debounced ~0.3s and throttled to one pass per 0.75s.
 //
-// Honest limitation: the badge is an OVERLAY — it is drawn on top of
-// the text, it does not push the following text aside the way a real
-// inline badge does. Placed at the true end of the name it reads
-// correctly, but the word right after the name ("đã", "· 1 ngày")
-// starts ~5pt later and the 20pt badge covers its first ~15pt, so
-// that word looks partly hidden until Facebook's layout makes room
-// for it — which an overlay cannot do. Inserting the badge INTO the
-// attributed string as a text attachment would fix that, but the
-// post/comment strings are owned by Facebook's ComponentKit layout
-// and mutating them risks breaking link ranges and tap handling, so
-// it is deliberately not attempted. The position itself is computed
-// from the name's glyph rect in the attributed string's own layout:
-// exact for UILabels and for text views/layers that expose their
+// Honest limitation: where the badge cannot go inline, it is an
+// OVERLAY — drawn on top of the text, it does not push the following
+// text aside the way a real inline badge does. Since root cause 9,
+// "mixed" strings (a name followed by more text: post and comment
+// headers) get the badge inline as a text attachment, so the
+// following text reflows to its right; the overlay now only covers
+// the next word when no settable attributed string is found for that
+// view, or when the inline string would wrap a single-line header
+// that cannot be widened. An exact string (top bar, profile name)
+// keeps the overlay, which is already correct there because nothing
+// follows the name on the line. The position itself is computed from
+// the name's glyph rect in the attributed string's own layout: exact
+// for UILabels and for text views/layers that expose their
 // attributed string (including CoreText fonts). For a container that
 // exposes no string at all, the font is estimated from the view's
 // height and the name range is assumed bold — the badge can then sit
 // a few points off. The attach log lines carry the measured name
 // width, font size, layout width and layer offset, so that case is
-// visible in the log instead of silent.
+// visible in the log instead of silent. Inline attach lines are
+// logged the same way (as "attach inline"), so the next log shows
+// which route each surface took.
 
 #import "FBPlus.h"
 #import "FBPPrefs.h"
@@ -1050,6 +1087,335 @@ static BOOL FBPResolveNameSource(UIView *view, NSString *target, FBPNameSource *
     return NO;
 }
 
+#pragma mark - Inline badge (NSTextAttachment)
+
+/// Marker attribute identifying the runs this tweak inserted inline
+/// (the non-breaking space and the attachment character right after
+/// the name). It is how a later scan pass knows the badge is already
+/// there (so it never inserts a second one), and how the toggle-off
+/// cleanup finds the runs to strip.
+static NSString * const kFBPInlineBadgeAttribute = @"FBPVerifiedBadgeInline";
+
+/// The blue check as an inline text attachment, sized `size` and
+/// centred on the name font's cap height: the image's centre sits at
+/// capHeight/2 above the baseline, so it reads at the same height as
+/// the name's letters instead of sitting on the baseline or floating
+/// above it.
+static NSTextAttachment *FBPVerifiedBadgeAttachment(CGFloat size, UIFont *nameFont) {
+    UIImage *symbol = [UIImage systemImageNamed:@"checkmark.seal.fill"];
+    if (!symbol) return nil;
+    UIImage *tinted = [symbol imageWithTintColor:FBPVerifiedBadgeBlue()];
+    if (!tinted) return nil;
+    NSTextAttachment *attachment = [[NSTextAttachment alloc] init];
+    attachment.image = tinted;
+    CGFloat capHeight = nameFont ? nameFont.capHeight : 10.0;
+    attachment.bounds = CGRectMake(0, (capHeight - size) / 2.0, size, size);
+    return attachment;
+}
+
+/// Deletes every run carrying the inline-badge marker from
+/// `mutableAttr` (the gap space and the attachment character).
+static void FBPStripInlineBadgeRuns(NSMutableAttributedString *mutableAttr) {
+    if (!mutableAttr.length) return;
+    NSMutableArray<NSValue *> *ranges = [NSMutableArray array];
+    [mutableAttr enumerateAttribute:kFBPInlineBadgeAttribute
+                            inRange:NSMakeRange(0, mutableAttr.length)
+                            options:0
+                         usingBlock:^(id value, NSRange range, BOOL *stop) {
+        if (value) [ranges addObject:[NSValue valueWithRange:range]];
+    }];
+    for (NSInteger i = (NSInteger)ranges.count - 1; i >= 0; i--) {
+        [mutableAttr deleteCharactersInRange:ranges[(NSUInteger)i].rangeValue];
+    }
+}
+
+/// YES when the string already carries this tweak's inline badge right
+/// after `nameRange`: a non-breaking space and then the attachment
+/// character (U+FFFC), both carrying the marker attribute.
+static BOOL FBPStringHasInlineBadgeAfterName(NSAttributedString *attr, NSRange nameRange) {
+    NSUInteger end = NSMaxRange(nameRange);
+    if (end + 1 >= attr.length) return NO;
+    if ([attr.string characterAtIndex:end] != 0x00A0) return NO;
+    if ([attr.string characterAtIndex:end + 1] != 0xFFFC) return NO;
+    id marker = [attr attribute:kFBPInlineBadgeAttribute atIndex:end + 1 effectiveRange:NULL];
+    return marker != nil;
+}
+
+/// How many line fragments `attr` needs in a `width`-wide container.
+/// The inline badge must not push a single-line header onto a second
+/// line the view is too short to show (a comment header is one 19pt
+/// line in a 197pt view): when it would, the caller widens the view
+/// first instead of truncating the header's tail.
+static NSInteger FBPLineCountForAttributedString(NSAttributedString *attr, CGFloat width) {
+    if (!attr.length || width < 20) return 0;
+    NSTextStorage *storage = [[NSTextStorage alloc] initWithAttributedString:attr];
+    NSLayoutManager *manager = [[NSLayoutManager alloc] init];
+    NSTextContainer *container = [[NSTextContainer alloc] initWithSize:CGSizeMake(width, CGFLOAT_MAX)];
+    container.lineFragmentPadding = 0;
+    [manager addTextContainer:container];
+    [storage addLayoutManager:manager];
+    [manager ensureLayoutForTextContainer:container];
+    NSInteger lines = 0;
+    CGFloat lastY = -1000000.0;
+    for (NSUInteger i = 0; i < manager.numberOfGlyphs; i++) {
+        CGRect frag = [manager lineFragmentRectForGlyphAtIndex:i effectiveRange:NULL];
+        if (fabs(CGRectGetMinY(frag) - lastY) > 0.5) { lines++; lastY = CGRectGetMinY(frag); }
+    }
+    return lines;
+}
+
+/// A settable attributed string for `view`: the view itself, a
+/// descendant text view, or a text layer — whichever first offers
+/// BOTH a getter and a setter for the string that contains `target`.
+/// The LEM experiment in the build #12 log proved this exists for the
+/// exact views that need it: FBRichTextComponentView 330x40 (post
+/// header) and 121x22 (top bar) both logged get=1/set=1 with
+/// inline=2. `outAttr` is the string as read.
+typedef struct {
+    id holder;
+    BOOL holderIsLayer;
+    BOOL useAttributedTextSetter; // view/descendant via setAttributedText:
+    BOOL useLayerStringProperty;  // CATextLayer .string
+    NSAttributedString *attr;
+} FBPInlineHolder;
+
+static BOOL FBPFindInlineHolder(UIView *view, NSString *target, FBPInlineHolder *out) {
+    // (a) The view itself.
+    if ([view respondsToSelector:@selector(attributedString)]) {
+        id v = [(id)view attributedString];
+        if ([v isKindOfClass:NSAttributedString.class]) {
+            NSRange r;
+            if ([view respondsToSelector:@selector(setAttributedString:)] &&
+                FBPNameRangeInString(((NSAttributedString *)v).string, target, &r)) {
+                out->holder = view; out->holderIsLayer = NO;
+                out->useAttributedTextSetter = NO; out->useLayerStringProperty = NO;
+                out->attr = v;
+                return YES;
+            }
+        }
+    }
+    if ([view respondsToSelector:@selector(attributedText)]) {
+        id v = [(id)view attributedText];
+        if ([v isKindOfClass:NSAttributedString.class]) {
+            NSRange r;
+            if ([view respondsToSelector:@selector(setAttributedText:)] &&
+                FBPNameRangeInString(((NSAttributedString *)v).string, target, &r)) {
+                out->holder = view; out->holderIsLayer = NO;
+                out->useAttributedTextSetter = YES; out->useLayerStringProperty = NO;
+                out->attr = v;
+                return YES;
+            }
+        }
+    }
+    // (b) A descendant text view.
+    UIView *desc = FBPDescendantTextViewWithName(view, target);
+    if (desc) {
+        if ([desc respondsToSelector:@selector(attributedString)]) {
+            id v = [(id)desc attributedString];
+            if ([v isKindOfClass:NSAttributedString.class] &&
+                [desc respondsToSelector:@selector(setAttributedString:)]) {
+                out->holder = desc; out->holderIsLayer = NO;
+                out->useAttributedTextSetter = NO; out->useLayerStringProperty = NO;
+                out->attr = v;
+                return YES;
+            }
+        }
+        if ([desc respondsToSelector:@selector(attributedText)]) {
+            id v = [(id)desc attributedText];
+            if ([v isKindOfClass:NSAttributedString.class] &&
+                [desc respondsToSelector:@selector(setAttributedText:)]) {
+                out->holder = desc; out->holderIsLayer = NO;
+                out->useAttributedTextSetter = YES; out->useLayerStringProperty = NO;
+                out->attr = v;
+                return YES;
+            }
+        }
+    }
+    // (c) A text layer. FBRichTextLayer exposes attributedString plus
+    // setAttributedString: (LEM badge probe in the log); a CATextLayer
+    // exposes the `string` property.
+    CALayer *textLayer = nil;
+    CGPoint offset = CGPointZero;
+    NSAttributedString *layerAttr = FBPAttributedStringFromLayers(view.layer, target,
+                                                                  &textLayer, &offset,
+                                                                  FBPBestGuessFontForView(view));
+    if (layerAttr && textLayer) {
+        if ([textLayer respondsToSelector:@selector(setAttributedString:)]) {
+            out->holder = textLayer; out->holderIsLayer = YES;
+            out->useAttributedTextSetter = NO; out->useLayerStringProperty = NO;
+            out->attr = layerAttr;
+            return YES;
+        }
+        if ([textLayer isKindOfClass:CATextLayer.class]) {
+            out->holder = textLayer; out->holderIsLayer = YES;
+            out->useAttributedTextSetter = NO; out->useLayerStringProperty = YES;
+            out->attr = layerAttr;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+/// Writes `string` back through the holder's setter and asks for a
+/// redraw. The setter is invoked through id (never a direct access on
+/// a typed receiver, same -Werror note as the rest of this file).
+static void FBPInlineHolderSetString(FBPInlineHolder *holder, NSAttributedString *string) {
+    if (holder->useLayerStringProperty) {
+        ((CATextLayer *)holder->holder).string = string;
+    } else if (holder->useAttributedTextSetter) {
+        [(id)holder->holder setAttributedText:string];
+    } else {
+        [(id)holder->holder setAttributedString:string];
+    }
+    if (holder->holderIsLayer) {
+        [(CALayer *)holder->holder setNeedsDisplay];
+    } else {
+        [(UIView *)holder->holder setNeedsDisplay];
+        [(UIView *)holder->holder setNeedsLayout];
+    }
+}
+
+/// Reads the holder's string back after a set, for verification.
+static NSAttributedString *FBPInlineHolderGetString(FBPInlineHolder *holder) {
+    if (holder->useLayerStringProperty) {
+        id s = ((CATextLayer *)holder->holder).string;
+        if ([s isKindOfClass:NSAttributedString.class]) return s;
+        return nil;
+    }
+    if ([holder->holder respondsToSelector:@selector(attributedString)]) {
+        id v = [(id)holder->holder attributedString];
+        if ([v isKindOfClass:NSAttributedString.class]) return v;
+    }
+    if ([holder->holder respondsToSelector:@selector(attributedText)]) {
+        id v = [(id)holder->holder attributedText];
+        if ([v isKindOfClass:NSAttributedString.class]) return v;
+    }
+    return nil;
+}
+
+/// Inserts the badge INLINE into the matched view's attributed string
+/// (a non-breaking space plus a checkmark text attachment right after
+/// the name), so the following text reflows to the right of the badge
+/// instead of being covered by an overlay. Only for "mixed" strings —
+/// a name followed by more text on the same line (a post header, a
+/// comment header). An exact string (top bar, profile name) keeps the
+/// overlay, which is already correct there and has nothing after the
+/// name to cover. Returns YES when the badge is inline (inserted just
+/// now, or already there). On any failure returns NO and the caller
+/// falls back to the overlay. `layoutWidth` is the text's layout
+/// container width from the overlay geometry (the layer's frame, or
+/// the owner's bounds).
+static BOOL FBPInlineBadgeForMatch(UIView *view, NSString *target, FBPNameSource *source,
+                                   CGFloat layoutWidth) {
+    FBPInlineHolder holder;
+    if (!FBPFindInlineHolder(view, target, &holder)) return NO;
+    NSAttributedString *current = holder.attr;
+    // Work on a copy with any earlier inline badge stripped: the scan
+    // re-runs, and a second insertion would stack badges. The strip
+    // only removes runs after the name, so the name range below is
+    // valid for the original string too.
+    NSMutableAttributedString *working = [current mutableCopy];
+    FBPStripInlineBadgeRuns(working);
+    NSRange nameRange;
+    if (!FBPNameRangeInString(working.string, target, &nameRange)) return NO;
+    // Mixed only: text after the name (past any spaces) means an
+    // overlay would cover it. An exact string keeps the overlay.
+    NSUInteger after = NSMaxRange(nameRange);
+    while (after < working.length &&
+           [[NSCharacterSet whitespaceCharacterSet] characterIsMember:[working.string characterAtIndex:after]]) after++;
+    if (after >= working.length) return NO;
+    BOOL wasInline = FBPStringHasInlineBadgeAfterName(current, nameRange);
+    UIFont *nameFont = FBPFontAtIndex(working, nameRange.location)
+        ?: (source->fontSize > 0 ? [UIFont boldSystemFontOfSize:source->fontSize]
+                                 : [UIFont boldSystemFontOfSize:17]);
+    CGFloat size = FBPVerifiedBadgeSizeForFontSize(nameFont.pointSize);
+    NSTextAttachment *attachment = FBPVerifiedBadgeAttachment(size, nameFont);
+    if (!attachment) return NO;
+    // The insertion: a non-breaking space (so the badge never wraps
+    // away from the name) plus the badge. The original space after
+    // the name is still there, so the next word keeps its gap too.
+    NSMutableAttributedString *insertion = [[NSMutableAttributedString alloc] init];
+    NSAttributedString *gap = [[NSAttributedString alloc]
+        initWithString:@"\u00A0"
+            attributes:@{ NSFontAttributeName : nameFont,
+                          kFBPInlineBadgeAttribute : @YES }];
+    [insertion appendAttributedString:gap];
+    NSAttributedString *attachmentString = [NSAttributedString attributedStringWithAttachment:attachment];
+    NSMutableAttributedString *attachmentMutable = [attachmentString mutableCopy];
+    [attachmentMutable addAttribute:kFBPInlineBadgeAttribute value:@YES
+                              range:NSMakeRange(0, attachmentMutable.length)];
+    [insertion appendAttributedString:attachmentMutable];
+    CGFloat insertedAdvance = ceil([gap boundingRectWithSize:CGSizeMake(CGFLOAT_MAX, CGFLOAT_MAX)
+                                                      options:NSStringDrawingUsesLineFragmentOrigin
+                                                      context:nil].size.width) + size;
+    NSMutableAttributedString *modified = [working mutableCopy];
+    [modified insertAttributedString:insertion atIndex:NSMaxRange(nameRange)];
+    // Fit: the badge must not push a single-line header onto a second
+    // line the view is too short to show. When it would, widen the
+    // view that owns the text container by the inserted advance —
+    // a comment header is one 19pt line in a 197pt view with empty
+    // space to its right, so widening keeps it on one line instead
+    // of clipping "Tác giả". A centred container (profile) never
+    // reaches here: its string is exact, not mixed. When the
+    // container is not tied to a view at all, there is nothing safe
+    // to widen, so fall back to the overlay instead.
+    NSInteger beforeLines = FBPLineCountForAttributedString(working, layoutWidth);
+    NSInteger afterLines = FBPLineCountForAttributedString(modified, layoutWidth);
+    if (afterLines > beforeLines) {
+        UIView *containerView = source->ownerIsTextView ? source->owner : view;
+        if (!source->ownerIsTextView && source->textWidth <= 0) return NO;
+        UIWindow *keyWindow = FBPVerifiedBadgeKeyWindow();
+        CGFloat containerRight = keyWindow
+            ? [containerView convertPoint:CGPointMake(CGRectGetMaxX(containerView.bounds), 0)
+                                         toView:keyWindow].x
+            : 0;
+        if (keyWindow && containerRight + insertedAdvance + 4 > CGRectGetWidth(keyWindow.bounds)) return NO;
+        CGRect frame = containerView.frame;
+        frame.size.width += insertedAdvance + 4;
+        containerView.frame = frame;
+        [containerView setNeedsLayout];
+        CGFloat widenedWidth = layoutWidth + insertedAdvance + 4;
+        afterLines = FBPLineCountForAttributedString(modified, widenedWidth);
+        if (afterLines > beforeLines) {
+            // Already inline and still wrapping (the frame was reset
+            // by a re-layout): leave the inline badge alone rather
+            // than stacking an overlay on top of it.
+            if (wasInline) return YES;
+            return NO;
+        }
+    }
+    if (wasInline) return YES; // already inline and it fits: nothing to set.
+    FBPInlineHolderSetString(&holder, modified);
+    // Verify by reading back: the attachment must be right after the name.
+    // A holder that silently drops the set (a component re-rendering
+    // from its model) fails here, and the caller falls back to the overlay.
+    NSAttributedString *readBack = FBPInlineHolderGetString(&holder);
+    if (!readBack) return NO;
+    NSRange verifyRange;
+    if (!FBPNameRangeInString(readBack.string, target, &verifyRange)) return NO;
+    if (!FBPStringHasInlineBadgeAfterName(readBack, verifyRange)) return NO;
+    FBPDiag(@"verifiedBadge", @"attach inline view=%@ frame=(%.0f,%.0f,%.0f,%.0f) size=%.0f nameW=%.0f font=%.0f layoutW=%.0f layerOff=(%.0f,%.0f)",
+            NSStringFromClass([view class]),
+            CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
+            CGRectGetWidth(view.frame), CGRectGetHeight(view.frame),
+            size, FBPNameAdvanceWidth(working, nameRange),
+            nameFont.pointSize, layoutWidth, source->textOffset.x, source->textOffset.y);
+    return YES;
+}
+
+/// Strips this tweak's inline badge from `view`'s string (toggle-off
+/// cleanup). No-op when the view has no inline badge.
+static void FBPRemoveInlineBadgeForView(UIView *view, NSString *target) {
+    if ([view isKindOfClass:UILabel.class]) return; // fast path owns labels; they never go inline.
+    FBPInlineHolder holder;
+    if (!FBPFindInlineHolder(view, target, &holder)) return;
+    NSMutableAttributedString *working = [holder.attr mutableCopy];
+    NSUInteger before = working.length;
+    FBPStripInlineBadgeRuns(working);
+    if (working.length == before) return;
+    FBPInlineHolderSetString(&holder, working);
+}
+
 /// Attaches the badge for one matching view, as a subview of the view's
 /// SUPERVIEW — never of the view itself, because the view may be a
 /// hosting view whose layer paints the text and whose own subviews would
@@ -1117,6 +1483,18 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     CGFloat badgeX = origin.x + endX + 4.0;
     CGFloat badgeY = origin.y + lineMidY - size / 2.0;
     if (badgeY < 0) badgeY = 0;
+    // Inline first for mixed strings (a name followed by more text):
+    // the badge goes INTO the string, so the following text reflows
+    // to its right instead of being covered by an overlay. On success
+    // (inserted just now, or already there) there is no overlay to
+    // add — drop any overlay badge an earlier pass/build left on
+    // this line, so the occurrence never shows two badges.
+    if (FBPInlineBadgeForMatch(view, target, &source, layoutWidth)) {
+        UIView *stale = FBPExistingBadgeForOccurrence(superview, CGPointMake(badgeX, badgeY));
+        if (stale) [stale removeFromSuperview];
+        FBPTraceFire("verifiedBadge.attached.superview");
+        return;
+    }
     // Second net: never attach a badge off-screen horizontally. A
     // badge whose centre lands outside the key window (the 40x40
     // view's badge computed to x=513 on a 430pt screen) is a
@@ -1215,6 +1593,9 @@ static void FBPScanWindowForVerifiedBadge(void) {
 
     BOOL enabled = FBPEnabled(FBPKeyFakeVerifiedBadge);
     NSString *target = enabled ? FBPVerifiedBadgeTargetName() : nil;
+    // The stored name, independent of the toggle: a cleanup-only pass
+    // (toggle off) still needs it to find and strip inline badges.
+    NSString *storedName = FBPVerifiedBadgeTargetName();
 
     NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
     NSMutableArray<UIView *> *matches = [NSMutableArray array];
@@ -1246,7 +1627,15 @@ static void FBPScanWindowForVerifiedBadge(void) {
 
         if (!target) {
             // Cleanup-only pass: no matching, just sweep stale badges below.
-            // (Still descend into subviews.)
+            // (Still descend into subviews.) Inline badges are stripped
+            // too, when the stored name still matches the view.
+            if (storedName) {
+                NSRange cleanupRange;
+                NSString *cleanupText = nil;
+                if (FBPViewMatchesName(view, storedName, &cleanupRange, &cleanupText)) {
+                    FBPRemoveInlineBadgeForView(view, storedName);
+                }
+            }
             for (UIView *sub in view.subviews) {
                 if (sub.tag == kFBPVerifiedBadgeTag) { [badgeHosts addObject:view]; break; }
             }
