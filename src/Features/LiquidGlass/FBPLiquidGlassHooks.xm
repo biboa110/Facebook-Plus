@@ -8,8 +8,9 @@
 // not touched here.
 //
 // Surfaces, each independent so one missing view costs only that surface:
-//   - top bar (FBNavigationBar / FBMovableNavigationBarView) and its round
-//     icon buttons (+, search, Messenger)
+//   - top bar (FBNavigationBar / FBMovableNavigationBarView); its icon
+//     buttons share one floating capsule, icons side by side, instead of
+//     one round pane per button
 //   - composer pill ("Bạn đang nghĩ gì?" / "What's on your mind?")
 //   - story cards in the feed's story tray
 //   - post action bar (Thích / Bình luận / Chia sẻ as glass pills) and the
@@ -39,6 +40,10 @@
 // same family as the tab bar glass tag 0x46424C47.
 static const NSInteger kFBPLGTagTopBar = 0x46424C01;
 static const NSInteger kFBPLGTagTopBarButton = 0x46424C02;
+// One shared capsule pane holding a whole cluster of top-bar buttons, in
+// the style the user approved: a single floating pill with the icons side
+// by side, instead of one round pane per button.
+static const NSInteger kFBPLGTagTopBarCluster = 0x46424C0B;
 static const NSInteger kFBPLGTagComposer = 0x46424C03;
 static const NSInteger kFBPLGTagStoryCard = 0x46424C04;
 static const NSInteger kFBPLGTagActionBar = 0x46424C05;
@@ -54,6 +59,11 @@ static const CGFloat FBPLGCornerPill = -2.0; // half the target's height
 
 static const void *kFBPLGSavedFill = &kFBPLGSavedFill;
 static const void *kFBPLGSavedBorder = &kFBPLGSavedBorder;
+static const void *kFBPLGSavedLayerFill = &kFBPLGSavedLayerFill;
+// A top-bar button's own fill, saved before the shared capsule clears it.
+static const void *kFBPLGButtonSavedFill = &kFBPLGButtonSavedFill;
+static const void *kFBPLGButtonSavedLayerFill = &kFBPLGButtonSavedLayerFill;
+static const void *kFBPLGButtonFillSaved = &kFBPLGButtonFillSaved;
 
 // One line per surface the first time it is glassed, so the exported log
 // proves which surfaces the build actually found on the device.
@@ -87,6 +97,35 @@ static UIView *FBPLGGlassTarget(UIView *host) {
     return host;
 }
 
+// Crystal-clear glass: the default UIGlassEffect carries a light tint that
+// reads as a flat grey slab over the app's black chrome. A clear tint keeps
+// the refraction and drops the haze, like the iOS 27 clear icons. Every
+// selector here is probed at runtime, so an SDK without it simply keeps the
+// default effect.
+static UIVisualEffect *FBPLGMakeGlassEffect(Class glassClass) {
+    SEL tinted = NSSelectorFromString(@"glassEffectWithTintColor:");
+    if ([glassClass respondsToSelector:tinted]) {
+        UIVisualEffect *effect =
+            ((id (*)(id, SEL, id))objc_msgSend)(glassClass, tinted, UIColor.clearColor);
+        if ([effect isKindOfClass:UIVisualEffect.class]) {
+            FBPLogOnce(@"liquid glass: effect tint=clear (class method)");
+            return effect;
+        }
+    }
+    UIVisualEffect *effect = [[glassClass alloc] init];
+    if ([effect isKindOfClass:UIVisualEffect.class]) {
+        SEL setTint = NSSelectorFromString(@"setTintColor:");
+        if ([effect respondsToSelector:setTint]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(effect, setTint, UIColor.clearColor);
+            FBPLogOnce(@"liquid glass: effect tint=clear (property)");
+        } else {
+            FBPLogOnce(@"liquid glass: effect tint=default");
+        }
+        return effect;
+    }
+    return nil;
+}
+
 // Applies (or, when the toggle is off, removes) one glass pane on @c host.
 // @c cornerRadius is a literal radius, FBPLGCornerAuto for the target's own
 // radius, or FBPLGCornerPill for a pill. When @c onTop is YES the pane is
@@ -104,6 +143,11 @@ static BOOL FBPApplyGlass(UIView *host, NSInteger tag, CGFloat cornerRadius, BOO
         NSNumber *border = objc_getAssociatedObject(target, kFBPLGSavedBorder);
         target.backgroundColor = (fill == NSNull.null) ? nil : (UIColor *)fill;
         target.layer.borderWidth = border.doubleValue;
+        id layerFill = objc_getAssociatedObject(target, kFBPLGSavedLayerFill);
+        target.layer.backgroundColor = (layerFill == NSNull.null || !layerFill)
+            ? NULL : ((UIColor *)layerFill).CGColor;
+        objc_setAssociatedObject(target, kFBPLGSavedLayerFill, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(target, kFBPLGSavedFill, nil,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(target, kFBPLGSavedBorder, nil,
@@ -113,6 +157,13 @@ static BOOL FBPApplyGlass(UIView *host, NSInteger tag, CGFloat cornerRadius, BOO
             if (hostFill) {
                 host.backgroundColor = (hostFill == NSNull.null) ? nil : (UIColor *)hostFill;
                 objc_setAssociatedObject(host, kFBPLGSavedFill, nil,
+                                         OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            id hostLayerFill = objc_getAssociatedObject(host, kFBPLGSavedLayerFill);
+            if (hostLayerFill) {
+                host.layer.backgroundColor = (hostLayerFill == NSNull.null)
+                    ? NULL : ((UIColor *)hostLayerFill).CGColor;
+                objc_setAssociatedObject(host, kFBPLGSavedLayerFill, nil,
                                          OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             }
         }
@@ -125,19 +176,30 @@ static BOOL FBPApplyGlass(UIView *host, NSInteger tag, CGFloat cornerRadius, BOO
     if (!glassClass) return NO;
 
     if (!glass) {
-        UIVisualEffect *effect = [[glassClass alloc] init];
-        if (![effect isKindOfClass:UIVisualEffect.class]) return NO;
+        UIVisualEffect *effect = FBPLGMakeGlassEffect(glassClass);
+        if (!effect) return NO;
         objc_setAssociatedObject(target, kFBPLGSavedFill,
                                  target.backgroundColor ?: (id)NSNull.null,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         objc_setAssociatedObject(target, kFBPLGSavedBorder,
                                  @(target.layer.borderWidth),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIColor *layerFill = target.layer.backgroundColor
+            ? [UIColor colorWithCGColor:target.layer.backgroundColor] : nil;
+        objc_setAssociatedObject(target, kFBPLGSavedLayerFill,
+                                 layerFill ?: (id)NSNull.null,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         if (target != host) {
             objc_setAssociatedObject(host, kFBPLGSavedFill,
                                      host.backgroundColor ?: (id)NSNull.null,
                                      OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            UIColor *hostLayerFill = host.layer.backgroundColor
+                ? [UIColor colorWithCGColor:host.layer.backgroundColor] : nil;
+            objc_setAssociatedObject(host, kFBPLGSavedLayerFill,
+                                     hostLayerFill ?: (id)NSNull.null,
+                                     OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             host.backgroundColor = UIColor.clearColor;
+            host.layer.backgroundColor = NULL;
         }
         glass = [[UIVisualEffectView alloc] initWithEffect:effect];
         glass.tag = tag;
@@ -162,6 +224,7 @@ static BOOL FBPApplyGlass(UIView *host, NSInteger tag, CGFloat cornerRadius, BOO
     glass.layer.cornerRadius = radius;
     glass.layer.masksToBounds = YES;
     target.backgroundColor = UIColor.clearColor;
+    target.layer.backgroundColor = NULL;
     target.layer.borderWidth = 0.0;
     if (onTop) [target bringSubviewToFront:glass];
     return YES;
@@ -241,12 +304,99 @@ static CGRect FBPLGRectInWindow(UIView *view) {
 
 #pragma mark - Top bar
 
+// A top-bar button's own solid fill, saved before the shared capsule
+// clears it so the icons float on the capsule instead of sitting in dark
+// circles. Restored when the toggle goes off. The button-specific keys keep
+// this apart from the fills FBPApplyGlass saves for its own panes.
+static void FBPLGClearButtonFill(UIView *button) {
+    if (objc_getAssociatedObject(button, kFBPLGButtonFillSaved)) return;
+    objc_setAssociatedObject(button, kFBPLGButtonSavedFill,
+                             button.backgroundColor ?: (id)NSNull.null,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIColor *layerFill = button.layer.backgroundColor
+        ? [UIColor colorWithCGColor:button.layer.backgroundColor] : nil;
+    objc_setAssociatedObject(button, kFBPLGButtonSavedLayerFill,
+                             layerFill ?: (id)NSNull.null,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    UIView *target = FBPLGGlassTarget(button);
+    if (target != button) {
+        objc_setAssociatedObject(target, kFBPLGButtonSavedFill,
+                                 target.backgroundColor ?: (id)NSNull.null,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        UIColor *targetLayerFill = target.layer.backgroundColor
+            ? [UIColor colorWithCGColor:target.layer.backgroundColor] : nil;
+        objc_setAssociatedObject(target, kFBPLGButtonSavedLayerFill,
+                                 targetLayerFill ?: (id)NSNull.null,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        target.backgroundColor = UIColor.clearColor;
+        target.layer.backgroundColor = NULL;
+    }
+    objc_setAssociatedObject(button, kFBPLGButtonFillSaved, @YES,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    button.backgroundColor = UIColor.clearColor;
+    button.layer.backgroundColor = NULL;
+}
+
+static void FBPLGRestoreButtonFill(UIView *button) {
+    if (!objc_getAssociatedObject(button, kFBPLGButtonFillSaved)) return;
+    id fill = objc_getAssociatedObject(button, kFBPLGButtonSavedFill);
+    id layerFill = objc_getAssociatedObject(button, kFBPLGButtonSavedLayerFill);
+    button.backgroundColor = (fill == NSNull.null) ? nil : (UIColor *)fill;
+    button.layer.backgroundColor = (layerFill == NSNull.null || !layerFill)
+        ? NULL : ((UIColor *)layerFill).CGColor;
+    UIView *target = FBPLGGlassTarget(button);
+    if (target != button) {
+        id targetFill = objc_getAssociatedObject(target, kFBPLGButtonSavedFill);
+        id targetLayerFill = objc_getAssociatedObject(target, kFBPLGButtonSavedLayerFill);
+        if (targetFill) {
+            target.backgroundColor = (targetFill == NSNull.null) ? nil : (UIColor *)targetFill;
+        }
+        if (targetLayerFill) {
+            target.layer.backgroundColor = (targetLayerFill == NSNull.null)
+                ? NULL : ((UIColor *)targetLayerFill).CGColor;
+        }
+        objc_setAssociatedObject(target, kFBPLGButtonSavedFill, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        objc_setAssociatedObject(target, kFBPLGButtonSavedLayerFill, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    objc_setAssociatedObject(button, kFBPLGButtonSavedFill, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(button, kFBPLGButtonSavedLayerFill, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    objc_setAssociatedObject(button, kFBPLGButtonFillSaved, nil,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+}
+
+// Lowest ancestor containing every view in @c views (a view counts as
+// containing itself).
+static UIView *FBPLGLowestCommonAncestor(NSArray<UIView *> *views) {
+    if (!views.count) return nil;
+    UIView *ancestor = views.firstObject;
+    while (ancestor) {
+        BOOL containsAll = YES;
+        for (UIView *view in views) {
+            if (view != ancestor && ![view isDescendantOfView:ancestor]) {
+                containsAll = NO;
+                break;
+            }
+        }
+        if (containsAll) return ancestor;
+        ancestor = ancestor.superview;
+    }
+    return nil;
+}
+
 // Round icon buttons (+, search, Messenger): square-ish views 28-52pt. The
-// wordmark is wide, so the aspect test keeps it out. Descending into a
-// glassed button is skipped, so a button and its inner icon are not both
-// glassed.
+// wordmark is wide, so the aspect test keeps it out. Buttons standing close
+// together share one floating capsule - a single pill holding the icons side
+// by side, in the style the user approved - with each button's own dark fill
+// cleared so the icons float on the capsule. A lone button keeps its own
+// round pane. Descending into a glassed button is skipped, so a button and
+// its inner icon are not both glassed.
 static void FBPLGApplyTopBarButtons(UIView *bar) {
     NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:bar];
+    NSMutableArray<UIView *> *buttons = [NSMutableArray array];
     NSInteger visited = 0;
     while (queue.count && visited < 300) {
         UIView *candidate = queue.firstObject;
@@ -256,13 +406,72 @@ static void FBPLGApplyTopBarButtons(UIView *bar) {
             CGFloat w = CGRectGetWidth(candidate.bounds);
             CGFloat h = CGRectGetHeight(candidate.bounds);
             if (w >= 28 && w <= 52 && h >= 28 && h <= 52 && w / h > 0.8 && w / h < 1.25) {
-                if (FBPApplyGlass(candidate, kFBPLGTagTopBarButton, FBPLGCornerPill, NO)) {
-                    FBPLGLogAppliedOnce(@"top bar button");
-                }
+                [buttons addObject:candidate];
                 continue;
             }
         }
         [queue addObjectsFromArray:candidate.subviews];
+    }
+    if (!buttons.count) return;
+
+    // Cluster buttons standing next to each other (a gap of at most 24pt in
+    // window space, so different superviews still compare); the hamburger
+    // on the left and the + / search / Messenger cluster on the right land
+    // in different clusters.
+    NSArray<UIView *> *sorted = [buttons sortedArrayUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        CGFloat ax = CGRectGetMinX(FBPLGRectInWindow(a));
+        CGFloat bx = CGRectGetMinX(FBPLGRectInWindow(b));
+        if (ax < bx) return NSOrderedAscending;
+        if (ax > bx) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    NSMutableArray<NSArray<UIView *> *> *clusters = [NSMutableArray array];
+    NSMutableArray<UIView *> *current = [NSMutableArray array];
+    CGFloat clusterMaxX = 0;
+    for (UIView *button in sorted) {
+        CGRect inWindow = FBPLGRectInWindow(button);
+        if (current.count && CGRectGetMinX(inWindow) - clusterMaxX > 24) {
+            [clusters addObject:[current copy]];
+            [current removeAllObjects];
+        }
+        [current addObject:button];
+        clusterMaxX = MAX(clusterMaxX, CGRectGetMaxX(inWindow));
+    }
+    if (current.count) [clusters addObject:[current copy]];
+
+    for (NSArray<UIView *> *cluster in clusters) {
+        if (!FBPEnabled(FBPKeyLiquidGlass)) {
+            for (UIView *button in cluster) {
+                FBPLGRestoreButtonFill(button);
+                FBPApplyGlass(button, kFBPLGTagTopBarButton, FBPLGCornerPill, NO);
+            }
+            UIView *lca = FBPLGLowestCommonAncestor(cluster);
+            if (lca) FBPApplyGlass(lca, kFBPLGTagTopBarCluster, FBPLGCornerPill, NO);
+            continue;
+        }
+        if (cluster.count >= 2) {
+            UIView *lca = FBPLGLowestCommonAncestor(cluster);
+            CGFloat clusterW = 0;
+            for (UIView *button in cluster) {
+                clusterW += CGRectGetWidth(button.bounds);
+            }
+            BOOL tight = lca && lca != bar &&
+                CGRectGetWidth(lca.bounds) <= clusterW + 32 &&
+                CGRectGetHeight(lca.bounds) >= 28 &&
+                CGRectGetHeight(lca.bounds) <= 64;
+            if (tight) {
+                if (FBPApplyGlass(lca, kFBPLGTagTopBarCluster, FBPLGCornerPill, NO)) {
+                    for (UIView *button in cluster) FBPLGClearButtonFill(button);
+                    FBPLGLogAppliedOnce(@"top bar cluster");
+                }
+                continue;
+            }
+        }
+        for (UIView *button in cluster) {
+            if (FBPApplyGlass(button, kFBPLGTagTopBarButton, FBPLGCornerPill, NO)) {
+                FBPLGLogAppliedOnce(@"top bar button");
+            }
+        }
     }
 }
 
@@ -311,8 +520,13 @@ static void FBPLGScanFeed(UIWindow *window) {
     // rounded card of story size in the top band inside a horizontal
     // scroller. The photo fills the card, so the pane goes on top of it.
     NSArray<UIView *> *cards = FBPLGCollectViewsWhere(window, 1500, 8, ^BOOL(UIView *candidate) {
-        if (![candidate isKindOfClass:UICollectionViewCell.class]) return NO;
-        NSString *reuse = [(id)candidate reuseIdentifier];
+        // The tray cells on the installed Facebook build are not always
+        // UICollectionViewCells, so the reuse identifier is probed instead
+        // of required, and the geometric checks below carry the match.
+        NSString *reuse = nil;
+        if ([candidate respondsToSelector:@selector(reuseIdentifier)]) {
+            reuse = [(id)candidate reuseIdentifier];
+        }
         if (reuse.length) {
             NSString *lower = reuse.lowercaseString;
             if ([lower containsString:@"story"] || [lower containsString:@"snack"] ||

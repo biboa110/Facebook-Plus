@@ -839,12 +839,13 @@ static NSDictionary *FBPCacheScheduleRow(void) {
     return row;
 }
 
-/// Localised string for a fake-verified row, with a literal Vietnamese
-/// fallback. The .deb bundle does contain these keys in Base and vi
-/// Localizable.strings, but on-device FBPL() has been seen returning the
-/// raw key itself for exactly these new keys, so a key returned unchanged
-/// means the lookup failed and the literal is shown instead. Only the
-/// fake-verified rows/footer/prompt use this; every other row keeps FBPL().
+/// Localised string for a row whose key FBPL() may not resolve on-device,
+/// with a literal Vietnamese fallback. The .deb bundle does contain these
+/// keys in Base and vi Localizable.strings, but on-device FBPL() has been
+/// seen returning the raw key itself for exactly these new keys, so a key
+/// returned unchanged means the lookup failed and the literal is shown
+/// instead. The fake-verified rows/footer/prompt and the Liquid Glass row
+/// use this; every other row keeps FBPL().
 static NSString *FBPVerifiedBadgeLocalizedString(NSString *key, NSString *fallback) {
     NSString *value = FBPL(key);
     if (value.length && ![value isEqualToString:key]) return value;
@@ -1072,7 +1073,7 @@ static NSArray<NSDictionary *> *FBPCategoryCatalog(void) {
             ]),
             FBPSection(nil, @[
                 FBPSwitchRow(FBPKeyGlassTabBar, FBPL(@"row.glasstabbar.title"), FBPL(@"row.glasstabbar.desc"), @"circle.hexagongrid"),
-                FBPSwitchRow(FBPKeyLiquidGlass, FBPL(@"row.liquidglass.title"), FBPL(@"row.liquidglass.desc"), @"circle.hexagongrid"),
+                FBPSwitchRow(FBPKeyLiquidGlass, FBPVerifiedBadgeLocalizedString(@"row.liquidglass.title", @"Kính lỏng"), FBPVerifiedBadgeLocalizedString(@"row.liquidglass.desc", @"Phủ kính trong suốt lên thanh trên, ô đăng bài, thẻ tin, thẻ bài viết, thanh tương tác và bảng bình luận — trong veo như kính iOS 27, chỉ viền khúc xạ ánh sáng. Mặc định tắt; máy cũ giữ giao diện đặc."), @"circle.hexagongrid"),
                 FBPSwitchRow(FBPKeyDisableHDR, FBPL(@"row.disablehdr.title"), FBPL(@"row.disablehdr.desc"), @"sun.max"),
             ]),
             FBPSection(FBPVerifiedBadgeLocalizedString(@"footer.fakeverified", @"Chỉ hiện trên máy này, để cho đẹp. Đây không phải xác minh của Meta và người khác không thấy."), @[
