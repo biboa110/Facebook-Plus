@@ -51,6 +51,7 @@ NSString *const FBPKeyOLEDDividers     = @"oledDividers";
 NSString *const FBPKeyHideSidebarUpgrades     = @"hideSidebarUpgrades";
 NSString *const FBPKeyHideSidebarAlsoFromMeta = @"hideSidebarAlsoFromMeta";
 NSString *const FBPKeyGlassTabBar      = @"glassTabBar";
+NSString *const FBPKeyLiquidGlass      = @"liquidGlass";
 NSString *const FBPKeyDisableHDR       = @"disableHDR";
 NSString *const FBPKeyFakeVerifiedBadge = @"fakeVerifiedBadge";
 NSString *const FBPKeyFakeVerifiedName  = @"fakeVerifiedName";

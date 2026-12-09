@@ -63,6 +63,9 @@ static NSString *const kSuiteName = @"com.shajon.fbplus";
         FBPKeyHideSidebarUpgrades     : @NO,
         FBPKeyHideSidebarAlsoFromMeta : @NO,
         FBPKeyGlassTabBar      : @NO,
+        // Off by default: glass over the main chrome is a look, not a fix,
+        // and it does nothing on iOS below 26 (no UIGlassEffect there).
+        FBPKeyLiquidGlass      : @NO,
         FBPKeyDisableHDR       : @NO,
         // Off by default: a cosmetic badge is opt-in, and it does nothing
         // until the user also enters their exact display name.

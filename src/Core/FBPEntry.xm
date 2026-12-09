@@ -27,6 +27,7 @@ extern void FBPInitLinkBridge(void);
 extern void FBPInitCallBlocker(void);
 extern void FBPInitSidebarHooks(void);
 extern void FBPInitVerifiedBadgeHooks(void);
+extern void FBPInitLiquidGlassHooks(void);
 
 /// Settles off the main thread whether this device can decode AV1, so the first
 /// caller is not the DASH reader on the main thread. `extern "C"`, unlike the
@@ -60,6 +61,7 @@ static void FBPInstallHooks(void) {
     FBPInitCallBlocker();
     FBPInitSidebarHooks();
     FBPInitVerifiedBadgeHooks();
+    FBPInitLiquidGlassHooks();
 }
 
 /// Facebook links only FBSharedFramework at launch and dlopens the rest, so a

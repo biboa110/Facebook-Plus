@@ -53,6 +53,7 @@ FacebookPlus_FILES = \
 	src/Features/Fonts/FBPFontHooks.xm \
 	src/Features/Fonts/FBPFontController.m \
 	src/Features/VerifiedBadge/FBPVerifiedBadgeHooks.xm \
+	src/Features/LiquidGlass/FBPLiquidGlassHooks.xm \
 	src/Features/Downloads/FBPDashManifest.m \
 	src/Features/Downloads/FBPDownloadVariants.m \
 	src/Features/Downloads/FBPMediaMuxer.m \
@@ -113,6 +114,7 @@ FBP_INCLUDE_DIRS = \
 	src/Features/Stories \
 	src/Features/Update \
 	src/Features/VerifiedBadge \
+	src/Features/LiquidGlass \
 	src/PluginsInject
 
 FacebookPlus_CFLAGS  = -fobjc-arc -Wno-deprecated-declarations \

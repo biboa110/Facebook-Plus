@@ -231,6 +231,8 @@
 "row.language.title" = "Ngôn ngữ";
 "row.linksinsafari.desc" = "Mở liên kết ngoài trong trình duyệt mặc định thay vì trình duyệt trong ứng dụng.";
 "row.linksinsafari.title" = "Mở liên kết trong Safari";
+"row.liquidglass.desc" = "Phủ kính trong suốt lên thanh trên, ô đăng bài, thẻ tin, thẻ bài viết, thanh tương tác và bảng bình luận — trong veo như kính iOS 27, chỉ viền khúc xạ ánh sáng. Mặc định tắt; máy cũ giữ giao diện đặc.";
+"row.liquidglass.title" = "Kính lỏng";
 "row.logclear.desc" = "Xóa toàn bộ nhật ký chẩn đoán đã lưu.";
 "row.logclear.title" = "Xóa nhật ký";
 "row.logexport.desc" = "Chia sẻ nhật ký chẩn đoán dưới dạng tệp văn bản.";

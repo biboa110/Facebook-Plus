@@ -1072,6 +1072,7 @@ static NSArray<NSDictionary *> *FBPCategoryCatalog(void) {
             ]),
             FBPSection(nil, @[
                 FBPSwitchRow(FBPKeyGlassTabBar, FBPL(@"row.glasstabbar.title"), FBPL(@"row.glasstabbar.desc"), @"circle.hexagongrid"),
+                FBPSwitchRow(FBPKeyLiquidGlass, FBPL(@"row.liquidglass.title"), FBPL(@"row.liquidglass.desc"), @"circle.hexagongrid"),
                 FBPSwitchRow(FBPKeyDisableHDR, FBPL(@"row.disablehdr.title"), FBPL(@"row.disablehdr.desc"), @"sun.max"),
             ]),
             FBPSection(FBPVerifiedBadgeLocalizedString(@"footer.fakeverified", @"Chỉ hiện trên máy này, để cho đẹp. Đây không phải xác minh của Meta và người khác không thấy."), @[

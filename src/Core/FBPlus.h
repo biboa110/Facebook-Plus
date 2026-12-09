@@ -87,6 +87,7 @@ extern NSString *const FBPKeyOLEDDividers;      // Show the faint post separator
 extern NSString *const FBPKeyHideSidebarUpgrades;     // Hide the "Upgrades" row in the left menu
 extern NSString *const FBPKeyHideSidebarAlsoFromMeta; // Hide the "Also from Meta" row in the left menu
 extern NSString *const FBPKeyGlassTabBar;       // Liquid glass behind the floating tab bar (iOS 26+)
+extern NSString *const FBPKeyLiquidGlass;       // Crystal-clear liquid glass over the top bar, composer, stories, action bar and comment sheet (iOS 26+, off by default)
 extern NSString *const FBPKeyDisableHDR;        // Force SDR rendering (clamp HDR photos and video)
 extern NSString *const FBPKeyFakeVerifiedBadge; // Local-only cosmetic verified badge next to the user's own display name (posts & comments)
 extern NSString *const FBPKeyFakeVerifiedName;  // Display name the fake badge matches, exactly as shown in the app ("" = unset)

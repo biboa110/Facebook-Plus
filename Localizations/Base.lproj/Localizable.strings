@@ -268,6 +268,8 @@
 "row.oled.title" = "OLED Dark Mode";
 "row.glasstabbar.desc" = "Replaces the solid pill behind the tab bar with the frosted glass iOS 26 draws. Older versions keep the solid bar.";
 "row.glasstabbar.title" = "Liquid Glass Tab Bar";
+"row.liquidglass.desc" = "Covers the top bar, composer, story cards, post cards, action bar and comment sheet in the same crystal-clear glass iOS 27 draws — fully see-through, only the edges refract light. Off by default; older versions keep the solid chrome.";
+"row.liquidglass.title" = "Liquid Glass";
 "row.oleddividers.desc" = "Keeps the faint lines between posts in OLED mode. Turn off for a fully black feed.";
 "row.oleddividers.title" = "Show Post Dividers";
 "row.oledgreydiag.desc" = "Logs large surfaces OLED left grey, for bug reports. Diagnostic builds only.";
