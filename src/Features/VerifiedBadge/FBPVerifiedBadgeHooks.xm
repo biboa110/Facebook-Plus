@@ -2142,7 +2142,7 @@ static void FBPSubtitleStyleForView(UIView *view, UIFont **outFont, UIColor **ou
         for (UIView *sub in candidate.subviews) [views addObject:sub];
     }
     if (outFont) *outFont = [UIFont systemFontOfSize:15];
-    if (outColor) *outColor = UIColor.secondaryLabel;
+    if (outColor) *outColor = [UIColor secondaryLabelColor];
 }
 
 // The overlay for `view` (a subtitle half), if one was placed: kept
@@ -2206,14 +2206,14 @@ static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine) {
     UIColor *color = nil;
     FBPSubtitleStyleForView(view, &font, &color);
     if (!font) font = [UIFont systemFontOfSize:15];
-    if (!color) color = UIColor.secondaryLabel;
+    if (!color) color = [UIColor secondaryLabelColor];
     CGFloat lineWidth = ceil([fakeLine sizeWithAttributes:@{ NSFontAttributeName : font }].width) + 2.0;
     UIColor *backdrop = nil;
     for (UIView *v = view; v; v = v.superview) {
         UIColor *bg = v.backgroundColor;
         if (bg && ![bg isEqual:UIColor.clearColor]) { backdrop = bg; break; }
     }
-    if (!backdrop) backdrop = UIColor.systemBackground;
+    if (!backdrop) backdrop = [UIColor systemBackgroundColor];
     CGRect frame = CGRectMake(CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
                               lineWidth, CGRectGetHeight(view.frame));
     UILabel *overlay = objc_getAssociatedObject(view, &kFBPFakeFollowersOverlayKey);
