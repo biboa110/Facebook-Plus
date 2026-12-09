@@ -409,6 +409,40 @@
 //     is built, so the subtitle renders the fake numbers natively.
 //     All overlay code (0xFB02 label, cell-hosted overlay,
 //     CTFontGetSize calibration, stale-overlay removal) is removed.
+//   * Root cause 21 — the build #34 payload hook NEVER fires for the
+//     profile (user report 15:11 09/12/26: "Mò tiếp giả người theo
+//     dõi"). The build #34 logs (12:47 and 12:48 09/12/26, toggle on,
+//     profile rendered, badge attaches) contain zero payload lines.
+//     Proven against the decrypted Facebook 588.1.0 IPA, not guessed:
+//     BKBloksTrustedPayload has exactly two initializers, both the
+//     same implementation — initWithVerifiedDeserializedJSONPayload:
+//     and initWithBackdooredDeserializedJSONPayload__UNSAFE: — and
+//     NO initWithData:/initWithRoot: (the earlier research note
+//     claiming those was wrong). In the whole FBSharedFramework
+//     binary each initializer is called from exactly ONE place:
+//     FBIXViewController -handleExternalAction:fromViewModel: (the
+//     Instant Experience flow), via fixed-selector thunks; the main
+//     Facebook binary and every other framework do not even contain
+//     the selector string. The profile's Bloks tree is built by the
+//     C++ Bloks layer from dynamic GraphQL models (the profile
+//     anchor classes have no methods at all), so no JSON-level ObjC
+//     entry point exists for the profile subtitle. The hook is kept
+//     (it is correct for Instant Experience payloads) and now logs
+//     once per launch when it fires, so the next log proves it is
+//     alive. The followers fix moves to the last point where the
+//     subtitle text is still mutable: FBRichTextLayer
+//     -setAttributedString: (and the FBRichTextComponentView setters
+//     that feed it). The layer is what paints Bloks text — the
+//     profile name already attaches through it — so rewriting the
+//     numbers in the attributed string BEFORE %orig makes the layer
+//     draw the fake numbers natively, with the subtitle's own font
+//     and colour. This is NOT an overlay: no view is added and
+//     nothing is painted over the real text; the layer draws one
+//     string. The name gate moves with it: the subtitle string
+//     never contains the name, so the rewrite only runs when the
+//     stored name is displayed in the same cell (walk up from the
+//     text view, check each ancestor's subtree), which is what
+//     stops it firing on somebody else's profile.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -1542,6 +1576,16 @@ static id FBPRewriteFollowersDataVariables(id json,
 /// launch when such a payload fails the name gate — that pair
 /// settles the literal-vs-dynamic question on the first install.
 static id FBPFakeFollowersRewritePayload(id json) {
+    // Root cause 21: prove the hook is alive. The old code only logged
+    // when a payload carried a literal followers line, so a silent log
+    // could not tell "hook never fires" from "hook fires on payloads
+    // with no literal line". This line fires once per launch, before
+    // any gate, whenever the hook runs at all.
+    static BOOL loggedPayloadFired = NO;
+    if (!loggedPayloadFired) {
+        loggedPayloadFired = YES;
+        FBPDiag(@"fakeFollowers", @"payload fired=1");
+    }
     if (!FBPEnabled(FBPKeyFakeFollowers)) return json;
     NSString *fakeFollowers = [[FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount]
         stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
@@ -1569,6 +1613,132 @@ static id FBPFakeFollowersRewritePayload(id json) {
                                                  fakeFollowers, fakeFollowing, &dataVar);
     FBPDiag(@"fakeFollowers", @"payload nameGate=1 literal=%d dataVar=%d",
             literal ? 1 : 0, dataVar ? 1 : 0);
+    return rewritten;
+}
+
+/// A copy of `attr` with the follower/following numbers replaced by
+/// the stored fake counts, or `attr` itself when nothing changes.
+/// The numbers are replaced in place (following first: it sits to the
+/// right, so replacing it cannot shift the followers number's range),
+/// which keeps every attribute of the original string — the fake
+/// numbers render with the subtitle's own font and colour.
+static NSAttributedString *FBPAttributedStringByApplyingFakeFollowers(NSAttributedString *attr,
+                                                                      NSString * _Nullable fakeFollowers,
+                                                                      NSString * _Nullable fakeFollowing,
+                                                                      BOOL *didRewrite) {
+    NSString *plain = attr.string;
+    NSMutableAttributedString *working = nil;
+    NSArray *steps = @[
+        @{ @"fake": fakeFollowing ?: @"", @"markers": @[ @"đang theo dõi", @"Following" ] },
+        @{ @"fake": fakeFollowers ?: @"", @"markers": @[ @"người theo dõi", @"followers" ] },
+    ];
+    for (NSDictionary *step in steps) {
+        NSString *fake = step[@"fake"];
+        if (!fake.length) continue;
+        for (NSString *marker in step[@"markers"]) {
+            NSString *current = working ? working.string : plain;
+            NSRange numberRange = FBPNumberRangeBeforeMarker(current, marker);
+            if (numberRange.location == NSNotFound) continue;
+            NSString *number = [current substringWithRange:numberRange];
+            if ([number isEqualToString:fake]) continue;
+            if (!working) working = [attr mutableCopy];
+            [working replaceCharactersInRange:numberRange withString:fake];
+            if (didRewrite) *didRewrite = YES;
+            break;
+        }
+    }
+    return working ?: attr;
+}
+
+/// YES when any view in `root`'s subtree (including `root` itself)
+/// displays `target` as a standalone name. BFS, capped, so a huge
+/// cell cannot stall a text-set path; only called after a followers
+/// line is actually found.
+static BOOL FBPSubtreeContainsName(UIView *root, NSString *target) {
+    if (!root || !target.length) return NO;
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:root];
+    NSInteger visited = 0;
+    while (queue.count && visited < 200) {
+        UIView *candidate = queue[0];
+        [queue removeObjectAtIndex:0];
+        visited++;
+        if (FBPViewMatchesName(candidate, target, NULL, NULL)) return YES;
+        [queue addObjectsFromArray:candidate.subviews];
+    }
+    return NO;
+}
+
+/// YES when the stored name is displayed anywhere in the same cell as
+/// `view`: walk up from `view` to the enclosing container (at most 8
+/// levels) and check each ancestor's subtree. The subtitle string
+/// never contains the name — the name lives in a sibling text view
+/// of the same profile header — so the gate has to look sideways
+/// through the shared container. This is what stops the rewrite from
+/// firing on somebody else's profile subtitle.
+static BOOL FBPAncestorSubtreeContainsName(UIView *view, NSString *target) {
+    UIView *ancestor = view;
+    for (NSInteger level = 0; level < 8 && ancestor; level++) {
+        if (FBPSubtreeContainsName(ancestor, target)) return YES;
+        ancestor = ancestor.superview;
+    }
+    return NO;
+}
+
+/// The fake-followers rewrite at the render layer (root cause 21).
+/// Returns `attr` unchanged unless it is a followers subtitle line in
+/// the user's own profile header, in which case it returns a copy
+/// with the numbers replaced by the stored fake counts. The
+/// replacement is inside the attributed string the layer is about to
+/// draw — no view is added and nothing is painted over the real text
+/// — so the fake numbers render natively with the subtitle's own
+/// font and colour. `view` is the text view the string belongs to
+/// (the layer's delegate, or the rich-text view itself); it is only
+/// used for the name gate. Logs flags only, never text: once per
+/// launch, the first followers line seen, the first name-gate pass
+/// with a rewrite, and the first name-gate miss.
+static NSAttributedString *FBPApplyFakeFollowersToAttributedString(NSAttributedString *attr,
+                                                                   UIView * _Nullable view) {
+    if (!attr.length) return attr;
+    if (!FBPEnabled(FBPKeyFakeFollowers)) return attr;
+    NSString *fakeFollowers = [[FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *fakeFollowing = [[FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!fakeFollowers.length && !fakeFollowing.length) return attr;
+    NSString *name = FBPVerifiedBadgeTargetName();
+    if (!name) return attr;
+    // A followers subtitle is short, starts with a digit and carries
+    // a followers marker (FBPStringIsFollowersLine). A post body that
+    // merely mentions followers is long and does not start with a
+    // digit, so it never reaches the gate at all.
+    NSString *plain = attr.string;
+    if (!FBPStringIsFollowersLine(plain)) return attr;
+    NSString *realFollowers = nil, *realFollowing = nil;
+    FBPRealCountsInSubtitleLine(plain, &realFollowers, &realFollowing);
+    if (!realFollowers.length && !realFollowing.length) return attr;
+    static BOOL loggedLayerLine = NO;
+    if (!loggedLayerLine) {
+        loggedLayerLine = YES;
+        FBPDiag(@"fakeFollowers", @"layer line=1");
+    }
+    if (!view || !FBPAncestorSubtreeContainsName(view, name)) {
+        static BOOL loggedLayerGateMiss = NO;
+        if (!loggedLayerGateMiss) {
+            loggedLayerGateMiss = YES;
+            FBPDiag(@"fakeFollowers", @"layer nameGate=0 skipped=1");
+        }
+        return attr;
+    }
+    BOOL didRewrite = NO;
+    NSAttributedString *rewritten = FBPAttributedStringByApplyingFakeFollowers(attr, fakeFollowers, fakeFollowing,
+                                                                                 &didRewrite);
+    if (didRewrite) {
+        static BOOL loggedLayerRewrite = NO;
+        if (!loggedLayerRewrite) {
+            loggedLayerRewrite = YES;
+            FBPDiag(@"fakeFollowers", @"layer nameGate=1 rewritten=1");
+        }
+    }
     return rewritten;
 }
 
@@ -2942,13 +3112,19 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
 %hook FBRichTextComponentView
 
 - (void)setAttributedString:(NSAttributedString *)attributedString {
-    %orig;
+    // Root cause 21: the fake-followers rewrite at the render layer.
+    // The string is rewritten before it is stored, so the layer draws
+    // the fake numbers natively. %orig must take the rewritten string
+    // explicitly: a bare %orig would pass the original argument.
+    attributedString = FBPApplyFakeFollowersToAttributedString(attributedString, (UIView *)self);
+    %orig(attributedString);
     FBPAttachBadgeForViewIfMatch((UIView *)self);
     FBPRequestVerifiedBadgeScan();
 }
 
 - (void)setAttributedText:(NSAttributedString *)attributedText {
-    %orig;
+    attributedText = FBPApplyFakeFollowersToAttributedString(attributedText, (UIView *)self);
+    %orig(attributedText);
     FBPAttachBadgeForViewIfMatch((UIView *)self);
     FBPRequestVerifiedBadgeScan();
 }
@@ -2970,14 +3146,20 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
 %hook FBRichTextLayer
 
 - (void)setAttributedString:(NSAttributedString *)attributedString {
-    %orig;
     // Best-effort immediate attach: a view-backed layer's delegate is
     // its view (the profile name's Bloks text paints through a layer).
     // When the delegate is not a view, the debounced scan below is the
     // backstop.
     // FBRichTextLayer is forward-declared: reach its delegate untyped.
     id delegate = [(id)self delegate];
-    if ([delegate isKindOfClass:UIView.class]) FBPAttachBadgeForViewIfMatch((UIView *)delegate);
+    UIView *delegateView = [delegate isKindOfClass:UIView.class] ? (UIView *)delegate : nil;
+    // Root cause 21: the fake-followers rewrite at the render layer.
+    // The delegate view is the name gate's anchor (its cell must also
+    // display the stored name); when there is no delegate view the
+    // rewrite is skipped and the probe logs the miss.
+    attributedString = FBPApplyFakeFollowersToAttributedString(attributedString, delegateView);
+    %orig(attributedString);
+    if (delegateView) FBPAttachBadgeForViewIfMatch(delegateView);
     FBPRequestVerifiedBadgeScan();
 }
 
@@ -3017,11 +3199,21 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
 // before the tree is built. BKBloksTrustedPayload lives in
 // FBSharedFramework; hooking -initWithVerifiedDeserializedJSONPayload:
 // rewrites the JSON once per tree and the subtitle renders the fake
-// numbers natively — no text is ever painted over. Only the JSON
-// init is hooked: initWithData: / initWithData:error: /
-// initWithRoot: take already-built trees, so there is nothing to
-// rewrite there. If this selector does not exist on the installed
-// Facebook build, %init logs and the hook is a no-op.
+// numbers natively — no text is ever painted over.
+// Root cause 21: this hook is NOT the profile's entry point. Proven
+// against the Facebook 588.1.0 IPA, BKBloksTrustedPayload has only
+// two initializers (this one and
+// initWithBackdooredDeserializedJSONPayload__UNSAFE:, same
+// implementation) — there is no initWithData: / initWithData:error: /
+// initWithRoot: on this class at all — and each initializer is called
+// from exactly one place in the app: FBIXViewController
+// -handleExternalAction:fromViewModel: (Instant Experience). The
+// profile tree never passes through it, so this hook is kept for
+// Instant Experience payloads only; the profile subtitle is handled
+// by the render-layer rewrite in FBRichTextLayer /
+// FBRichTextComponentView (see FBPApplyFakeFollowersToAttributedString).
+// If this selector does not exist on the installed Facebook build,
+// %init logs and the hook is a no-op.
 %hook BKBloksTrustedPayload
 
 - (instancetype)initWithVerifiedDeserializedJSONPayload:(id)payload {
