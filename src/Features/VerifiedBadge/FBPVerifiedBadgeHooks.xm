@@ -395,6 +395,20 @@
 //     and no clipping ancestor hiding it. The sweep now logs every
 //     removal (class/frame, spacer flag) so a future disappearance
 //     leaves a trace.
+//   * Root cause 20 — the fake follower count still does not show,
+//     and the overlay approach is dropped entirely (user report
+//     12:09 09/12/26: "bỏ hẳn quả này đi — chèn chữ vào k ăn thua").
+//     Builds #30-#33 proved every on-screen path fails: the Bloks
+//     subtitle has no settable text API, and the opaque overlay
+//     (builds #31-#33) could never sit exactly on the real glyphs
+//     — it ghosted beside them in the build #32 screenshot, and the
+//     build #33 re-host/calibration fix was never confirmed on
+//     device. Fixed at the data layer instead: BKBloksTrustedPayload
+//     -initWithVerifiedDeserializedJSONPayload: rewrites the
+//     follower/following numbers in the Bloks JSON before the tree
+//     is built, so the subtitle renders the fake numbers natively.
+//     All overlay code (0xFB02 label, cell-hosted overlay,
+//     CTFontGetSize calibration, stale-overlay removal) is removed.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -455,16 +469,16 @@
 #import <CoreText/CoreText.h>
 #import <objc/runtime.h>
 
+// FBSharedFramework. The Bloks payload a tree is built from; the
+// fake-followers data-layer hook rewrites its JSON before the tree
+// is built. Forward-declared: the class is not in the tweak's
+// headers, and only the hooked init is used.
+@interface BKBloksTrustedPayload : NSObject
+@end
+
 // Tag for the badge image view, found again with -viewWithTag: rather than
 // re-created, so repeated scans cannot stack duplicate badges.
 static const NSInteger kFBPVerifiedBadgeTag = 0xFB01;
-
-// Tag for the fake-followers overlay label (build #31): a plain UILabel
-// that covers a Bloks subtitle line whose text lives only in the
-// accessibility label, showing the fake line. Distinct from the badge
-// tag: the sweep, the badge dedupe and the scan's badge prune must
-// never see it as a badge, and it must never be swept as one.
-static const NSInteger kFBPFakeFollowersOverlayTag = 0xFB02;
 
 // Forward declaration: the contains-match helper is defined with the
 // window scan below, but the UILabel fast path above it needs it too.
@@ -1219,7 +1233,38 @@ static void FBPAttachLabelBadge(UILabel *label, CGPoint point, CGFloat nameWidth
     }
 }
 
-#pragma mark - Fake follower / following counts (local only)
+#pragma mark - Fake follower / following counts via Bloks payload (local only)
+
+/// The fake follower/following counts, rewritten at the DATA layer
+/// instead of on screen (build #34). The profile subtitle is
+/// server-driven Bloks JSON, rendered by CoreText with no settable
+/// text API — every on-screen rewrite (setText:, textStorage,
+/// setAttributedString:) found nothing writable, and the opaque
+/// overlay label (builds #31-#33) could never sit exactly on the
+/// real glyphs, so it ghosted beside them. The user dropped that
+/// approach outright. The Bloks tree is built from a
+/// BKBloksTrustedPayload (FBSharedFramework), so the JSON is
+/// rewritten BEFORE the tree is built and the fake number renders
+/// natively: same font, same position, nothing painted over.
+///
+/// Two shapes are handled, because static analysis of the payload
+/// cannot tell which one the server uses for this subtitle:
+///   (a) literal string: the subtitle arrives as a plain string
+///       ("1 người theo dõi · 1 đang theo dõi", or the two halves
+///       separately) and the number before each marker is replaced
+///       in the string itself;
+///   (b) data variable: the subtitle is a template with a "data"
+///       array, and the count lives in a variable's "initial"
+///       value — that value is rewritten when it equals the real
+///       count parsed from the subtitle text in the same payload.
+///
+/// Gates: followers toggle on, the count being replaced non-empty,
+/// and the payload contains a string exactly equal to the stored
+/// verified name (own-profile gate — a Bloks payload is per-screen,
+/// so another user's profile payload never carries this name).
+/// Nothing is logged with user data: the payload log carries only
+/// 0/1 flags, so the first install settles the literal-vs-dynamic
+/// question without another build.
 
 /// The number run immediately before the first occurrence of
 /// `marker` in `string`, or NSNotFound when there is no number
@@ -1231,7 +1276,7 @@ static NSRange FBPNumberRangeBeforeMarker(NSString *string, NSString *marker) {
     NSRange markerRange = [string rangeOfString:marker options:NSCaseInsensitiveSearch];
     if (markerRange.location == NSNotFound) return NSMakeRange(NSNotFound, 0);
     NSUInteger end = markerRange.location;
-    NSCharacterSet *spaces = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    NSCharacterSet *spaces = [NSCharacterSet whitespaceAndNewlineCharacterSet];
     while (end > 0 && [spaces characterIsMember:[string characterAtIndex:end - 1]]) end--;
     NSCharacterSet *numberChars = [NSCharacterSet characterSetWithCharactersInString:@"0123456789.,"];
     NSUInteger start = end;
@@ -1246,217 +1291,288 @@ static NSRange FBPNumberRangeBeforeMarker(NSString *string, NSString *marker) {
     return NSMakeRange(start, end - start);
 }
 
-/// The edits that turn a followers line into the user's custom
-/// counts. Each edit is @[ NSValue(range in `text`), replacement ].
-/// Edits are ordered rightmost-first, so applying them in order to a
-/// mutable copy of `text` yields the rewritten string. Returns nil
-/// when the text holds no followers line or nothing would change.
-/// A followers line can share its text view with other header lines
-/// (name above, bio below), so the match is per line: a line
-/// qualifies when it is short (< 80 chars), starts with a digit and
-/// carries a followers marker ("người theo dõi" / "followers" or
-/// "đang theo dõi" / "Following"). The old whole-string check
-/// rejected those views outright — the toggle was on and the count
-/// was set, yet the profile kept its real numbers and the log had
-/// no follower lines at all (build #28). Post/comment body text
-/// never matches a qualifying line, so it is never rewritten. A
-/// stored count that is empty leaves that number alone.
-static NSArray<NSArray *> * _Nullable FBPFakeFollowersEdits(NSString *text) {
-    if (!FBPEnabled(FBPKeyFakeFollowers)) return nil;
-    if (!text.length) return nil;
-    NSString *followerCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount];
-    followerCount = [followerCount stringByTrimmingCharactersInSet:
-                                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSString *followingCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount];
-    followingCount = [followingCount stringByTrimmingCharactersInSet:
-                                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!followerCount.length && !followingCount.length) return nil;
-    NSMutableArray<NSArray *> *edits = [NSMutableArray array];
-    NSUInteger length = text.length;
-    NSUInteger lineStart = 0;
-    while (lineStart < length) {
-        NSRange lineRange = [text lineRangeForRange:NSMakeRange(lineStart, 0)];
-        if (lineRange.length == 0) break;
-        NSString *line = [text substringWithRange:lineRange];
-        NSString *trimmedLine = [line stringByTrimmingCharactersInSet:
-                                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (trimmedLine.length && trimmedLine.length < 80 &&
-            [[NSCharacterSet decimalDigitCharacterSet]
-                characterIsMember:[trimmedLine characterAtIndex:0]]) {
-            // Offset of the trimmed line inside the full string, so
-            // ranges computed on the line apply to the original too.
-            NSRange firstVisible = [line rangeOfCharacterFromSet:
-                [NSCharacterSet whitespaceAndNewlineCharacterSet].invertedSet];
-            NSUInteger offset = lineRange.location +
-                (firstVisible.location == NSNotFound ? 0 : firstVisible.location);
-            NSRange followingRange = FBPNumberRangeBeforeMarker(trimmedLine, @"đang theo dõi");
-            if (followingRange.location == NSNotFound) {
-                followingRange = FBPNumberRangeBeforeMarker(trimmedLine, @"Following");
-            }
-            if (followingRange.location != NSNotFound && followingCount.length) {
-                [edits addObject:@[ [NSValue valueWithRange:NSMakeRange(followingRange.location + offset, followingRange.length)],
-                                    followingCount ]];
-            }
-            NSRange followersRange = FBPNumberRangeBeforeMarker(trimmedLine, @"người theo dõi");
-            if (followersRange.location == NSNotFound) {
-                followersRange = FBPNumberRangeBeforeMarker(trimmedLine, @"followers");
-            }
-            if (followersRange.location != NSNotFound && followerCount.length) {
-                [edits addObject:@[ [NSValue valueWithRange:NSMakeRange(followersRange.location + offset, followersRange.length)],
-                                    followerCount ]];
-            }
+/// The real counts carried by a followers subtitle line, or nil for
+/// the one that is absent. Vietnamese markers first, then the
+/// English ones the server uses for other locales.
+static void FBPRealCountsInSubtitleLine(NSString *line,
+                                        NSString * _Nullable *outFollowers,
+                                        NSString * _Nullable *outFollowing) {
+    if (outFollowers) *outFollowers = nil;
+    if (outFollowing) *outFollowing = nil;
+    if (!line.length) return;
+    NSString *followers = nil;
+    NSRange followersRange = FBPNumberRangeBeforeMarker(line, @"người theo dõi");
+    if (followersRange.location != NSNotFound) followers = [line substringWithRange:followersRange];
+    if (!followers) {
+        followersRange = FBPNumberRangeBeforeMarker(line, @"followers");
+        if (followersRange.location != NSNotFound) followers = [line substringWithRange:followersRange];
+    }
+    NSString *following = nil;
+    NSRange followingRange = FBPNumberRangeBeforeMarker(line, @"đang theo dõi");
+    if (followingRange.location != NSNotFound) following = [line substringWithRange:followingRange];
+    if (!following) {
+        followingRange = FBPNumberRangeBeforeMarker(line, @"Following");
+        if (followingRange.location != NSNotFound) following = [line substringWithRange:followingRange];
+    }
+    if (outFollowers) *outFollowers = followers;
+    if (outFollowing) *outFollowing = following;
+}
+
+/// YES when `value` looks like a followers subtitle line: short,
+/// starts with a digit, carries a followers marker.
+static BOOL FBPStringIsFollowersLine(NSString *value) {
+    if (!value.length || value.length > 120) return NO;
+    if (![[NSCharacterSet decimalDigitCharacterSet]
+            characterIsMember:[value characterAtIndex:0]]) return NO;
+    return ([value rangeOfString:@"người theo dõi" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [value rangeOfString:@"followers" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [value rangeOfString:@"đang theo dõi" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+            [value rangeOfString:@"Following" options:NSCaseInsensitiveSearch].location != NSNotFound);
+}
+
+/// Walks `json` (dictionary / array / string) and collects whether
+/// any string value equals `name` exactly, and the real
+/// follower/following numbers from the first followers subtitle
+/// line found. Recursion is bounded by the payload's own shape;
+/// Bloks payloads are small trees.
+static void FBPScanFollowersPayload(id json, NSString *name,
+                                    BOOL *outHasName,
+                                    NSString * _Nullable *outRealFollowers,
+                                    NSString * _Nullable *outRealFollowing) {
+    if ([json isKindOfClass:NSString.class]) {
+        NSString *value = (NSString *)json;
+        if (outHasName && !*outHasName && [value isEqualToString:name]) *outHasName = YES;
+        if (FBPStringIsFollowersLine(value)) {
+            NSString *followers = nil, *following = nil;
+            FBPRealCountsInSubtitleLine(value, &followers, &following);
+            if (outRealFollowers && !*outRealFollowers) *outRealFollowers = followers;
+            if (outRealFollowing && !*outRealFollowing) *outRealFollowing = following;
         }
-        lineStart = NSMaxRange(lineRange);
-    }
-    if (!edits.count) return nil;
-    // Rightmost first, so applying one edit cannot shift the next
-    // edit's range. (The following number sits after the followers
-    // number in the line, so it is already rightmost in practice;
-    // the sort is what guarantees it.)
-    [edits sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
-        NSRange ra = [a[0] rangeValue], rb = [b[0] rangeValue];
-        if (ra.location > rb.location) return NSOrderedAscending;
-        if (ra.location < rb.location) return NSOrderedDescending;
-        return NSOrderedSame;
-    }];
-    return edits;
-}
-
-/// Applies `edits` (rightmost-first, from FBPFakeFollowersEdits)
-/// to a copy of `text`. Returns the rewritten string, or nil when
-/// the edits change nothing.
-static NSString * _Nullable FBPStringByApplyingFakeFollowersEdits(NSString *text, NSArray<NSArray *> *edits) {
-    NSMutableString *replaced = [text mutableCopy];
-    for (NSArray *edit in edits) {
-        [replaced replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
-    }
-    if ([replaced isEqualToString:text]) return nil;
-    return [replaced copy];
-}
-
-/// YES when any line of `text` looks like a followers line (short,
-/// starts with a digit, carries a followers marker) — whether or
-/// not an edit applies. Diagnostic only: it tells the log the
-/// subtitle was reached even when the toggle is off, the counts are
-/// empty, or the numbers already match.
-static BOOL FBPTextHasFollowersLine(NSString *text) {
-    if (!text.length) return NO;
-    NSUInteger length = text.length;
-    NSUInteger lineStart = 0;
-    while (lineStart < length) {
-        NSRange lineRange = [text lineRangeForRange:NSMakeRange(lineStart, 0)];
-        if (lineRange.length == 0) break;
-        NSString *trimmedLine = [[text substringWithRange:lineRange] stringByTrimmingCharactersInSet:
-            [NSCharacterSet whitespaceAndNewlineCharacterSet]];
-        if (trimmedLine.length && trimmedLine.length < 80 &&
-            [[NSCharacterSet decimalDigitCharacterSet]
-                characterIsMember:[trimmedLine characterAtIndex:0]] &&
-            ([trimmedLine rangeOfString:@"người theo dõi" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-             [trimmedLine rangeOfString:@"followers" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-             [trimmedLine rangeOfString:@"đang theo dõi" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-             [trimmedLine rangeOfString:@"Following" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-            return YES;
-        }
-        lineStart = NSMaxRange(lineRange);
-    }
-    return NO;
-}
-
-/// Logs the first followers line seen without a replacement in this
-/// launch (class/frame only, never text): it proves the subtitle was
-/// reached, and the flags say why nothing changed — toggle off, or
-/// no counts entered. Without it, a silent function and a missing
-/// subtitle look identical in the log (build #28). `source` says
-/// where the line was seen from (label / rich / rich-direct / plain
-/// / text / accessibility), so build #30 can tell a found-but-
-/// unwritable subtitle from a subtitle that was never reached.
-static void FBPLogFakeFollowersSeenOnce(UIView *view, NSString *source) {
-    static BOOL logged = NO;
-    if (logged || !view) return;
-    logged = YES;
-    BOOL toggleOn = FBPEnabled(FBPKeyFakeFollowers);
-    NSString *followerCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount];
-    NSString *followingCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount];
-    FBPDiag(@"fakeFollowers", @"seen %@ frame=(%.0f,%.0f,%.0f,%.0f) toggle=%d hasFollowers=%d hasFollowing=%d src=%@",
-            NSStringFromClass([view class]),
-            CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
-            CGRectGetWidth(view.frame), CGRectGetHeight(view.frame),
-            toggleOn ? 1 : 0,
-            (followerCount.length > 0) ? 1 : 0,
-            (followingCount.length > 0) ? 1 : 0,
-            source ?: @"?");
-}
-
-/// Rewrites a UILabel's followers line with the custom counts, if
-/// it is one. Runs on every label the fast path and the scan visit,
-/// so it must be cheap for the 99% of labels that are not the
-/// subtitle: the toggle, the length and the first-character checks
-/// reject those before any string is allocated. Writes back only
-/// when the text actually changed, so setting the text cannot
-/// re-enter this helper in a loop (the rewritten text rewrites to
-/// itself); the static guard below is what keeps a layout-triggered
-/// storm from stacking writes anyway. Attributed labels keep their
-/// attributes: the same edits are applied to a mutable copy of the
-/// attributed string instead of rebuilding it from scratch. The
-/// real numbers come back as soon as Facebook rebuilds the header
-/// — the rewrite only lives in the on-screen string — so turning
-/// the toggle off and reopening the profile restores them.
-static void FBPApplyFakeFollowersToLabel(UILabel *label) {
-    static BOOL applying = NO;
-    if (applying) return;
-    // Our own overlay label is already fake: never rewrite it (its
-    // text would consume the once-per-launch "seen" log, and its
-    // setText: would re-enter this helper on every placement).
-    if (label.tag == kFBPFakeFollowersOverlayTag) return;
-    if (FBPViewIsInOwnSettings(label) || FBPViewIsInAlert(label)) return;
-    NSString *text = FBPVerifiedBadgeLabelText(label);
-    if (!text.length) return;
-    NSArray<NSArray *> *edits = FBPFakeFollowersEdits(text);
-    if (!edits) {
-        if (FBPTextHasFollowersLine(text)) FBPLogFakeFollowersSeenOnce(label, @"label");
         return;
     }
-    NSString *replaced = FBPStringByApplyingFakeFollowersEdits(text, edits);
-    if (!replaced) return;
-    // Same -Werror note as FBPVerifiedBadgeLabelText: the label's
-    // attributed string must be read and written through id, never
-    // as a direct `label.attributedText` access on the typed receiver.
-    NSAttributedString *labelAttr = nil;
-    if ([label respondsToSelector:@selector(attributedText)]) {
-        id v = [(id)label attributedText];
-        if ([v isKindOfClass:NSAttributedString.class]) labelAttr = v;
-    }
-    applying = YES;
-    if (labelAttr.length && [labelAttr.string isEqualToString:text]) {
-        NSMutableAttributedString *workingAttr = [labelAttr mutableCopy];
-        for (NSArray *edit in edits) {
-            [workingAttr replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
+    if ([json isKindOfClass:NSDictionary.class]) {
+        for (id key in [(NSDictionary *)json allKeys]) {
+            FBPScanFollowersPayload([(NSDictionary *)json objectForKey:key], name,
+                                    outHasName, outRealFollowers, outRealFollowing);
         }
-        [(id)label setAttributedText:workingAttr];
-    } else {
-        label.text = replaced;
+        return;
     }
-    applying = NO;
-    FBPDiag(@"fakeFollowers", @"replaced label %@ frame=(%.0f,%.0f,%.0f,%.0f)",
-            NSStringFromClass([label class]),
-            CGRectGetMinX(label.frame), CGRectGetMinY(label.frame),
-            CGRectGetWidth(label.frame), CGRectGetHeight(label.frame));
+    if ([json isKindOfClass:NSArray.class]) {
+        for (id item in (NSArray *)json) {
+            FBPScanFollowersPayload(item, name, outHasName, outRealFollowers, outRealFollowing);
+        }
+    }
 }
 
-// FBPApplyFakeFollowersToRichText is defined after the inline-holder
-// machinery below (it resolves the settable string through
-// FBPFindInlineHolder, which is defined there). Its callers are all
-// after that definition, so no forward declaration is strictly
-// needed; the prototype is here so the function is visible next to
-// the label helper it mirrors.
-static void FBPApplyFakeFollowersToRichText(id holder);
+/// A copy of `json` with every literal followers number replaced by
+/// the stored fake counts. Strings are rewritten in the copy;
+/// dictionaries and arrays are rebuilt, so the caller's original
+/// payload is never mutated. A number is only replaced when the fake
+/// count differs from it, so a payload whose numbers already match
+/// comes back unchanged. Sets `didRewrite` when at least one number
+/// actually changed.
+static id FBPRewriteFollowersLiteral(id json,
+                                     NSString * _Nullable fakeFollowers,
+                                     NSString * _Nullable fakeFollowing,
+                                     BOOL *didRewrite) {
+    if ([json isKindOfClass:NSString.class]) {
+        NSString *value = (NSString *)json;
+        NSMutableString *working = nil;
+        // Rightmost first: the following number sits after the
+        // followers number in a combined line, so replacing it
+        // cannot shift the followers number's range.
+        NSArray *steps = @[
+            @{ @"fake": fakeFollowing ?: @"", @"markers": @[ @"đang theo dõi", @"Following" ] },
+            @{ @"fake": fakeFollowers ?: @"", @"markers": @[ @"người theo dõi", @"followers" ] },
+        ];
+        for (NSDictionary *step in steps) {
+            NSString *fake = step[@"fake"];
+            if (!fake.length) continue;
+            for (NSString *marker in step[@"markers"]) {
+                NSString *current = working ?: value;
+                NSRange numberRange = FBPNumberRangeBeforeMarker(current, marker);
+                if (numberRange.location == NSNotFound) continue;
+                NSString *number = [current substringWithRange:numberRange];
+                if ([number isEqualToString:fake]) continue;
+                if (!working) working = [value mutableCopy];
+                [working replaceCharactersInRange:numberRange withString:fake];
+                if (didRewrite) *didRewrite = YES;
+                break;
+            }
+        }
+        return working ?: value;
+    }
+    if ([json isKindOfClass:NSDictionary.class]) {
+        NSMutableDictionary *copy = [NSMutableDictionary dictionaryWithCapacity:[(NSDictionary *)json count]];
+        for (id key in [(NSDictionary *)json allKeys]) {
+            copy[key] = FBPRewriteFollowersLiteral([(NSDictionary *)json objectForKey:key],
+                                                   fakeFollowers, fakeFollowing, didRewrite);
+        }
+        return copy;
+    }
+    if ([json isKindOfClass:NSArray.class]) {
+        NSMutableArray *copy = [NSMutableArray arrayWithCapacity:[(NSArray *)json count]];
+        for (id item in (NSArray *)json) {
+            [copy addObject:FBPRewriteFollowersLiteral(item, fakeFollowers, fakeFollowing, didRewrite)];
+        }
+        return copy;
+    }
+    return json;
+}
+
+/// The number a count string denotes ("9" -> 9, "100.000" ->
+/// 100000), or nil when the string is not a plain number ("10K").
+/// "." and "," are thousands separators here, never decimals:
+/// follower counts are whole numbers.
+static NSNumber * _Nullable FBPNumberFromCountString(NSString *value) {
+    if (!value.length) return nil;
+    NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:@"0123456789., "];
+    if ([value rangeOfCharacterFromSet:[allowed invertedSet]].location != NSNotFound) return nil;
+    NSString *digits = [[value componentsSeparatedByCharactersInSet:
+        [[NSCharacterSet decimalDigitCharacterSet] invertedSet]] componentsJoinedByString:@""];
+    if (!digits.length) return nil;
+    return [NSNumber numberWithLongLong:[digits longLongValue]];
+}
+
+/// A copy of `json` with Bloks "data" variables rewritten: a
+/// variable whose "initial" value equals a real count from the
+/// subtitle gets the fake count instead. The variable is matched by
+/// VALUE, not by name — the payload gives no stable variable name
+/// to match on, and the name gate already proved this is the user's
+/// own profile payload. A fake count that parses as a plain number
+/// ("9", "100.000") is stored as a number, matching the original's
+/// type; anything else ("10K") is stored verbatim as a string.
+/// Sets `didRewrite` when at least one variable changed.
+static id FBPRewriteFollowersDataVariables(id json,
+                                           NSString * _Nullable realFollowers,
+                                           NSString * _Nullable realFollowing,
+                                           NSString * _Nullable fakeFollowers,
+                                           NSString * _Nullable fakeFollowing,
+                                           BOOL *didRewrite) {
+    if ([json isKindOfClass:NSDictionary.class]) {
+        NSDictionary *dict = (NSDictionary *)json;
+        NSMutableDictionary *copy = nil;
+        id data = dict[@"data"];
+        if ([data isKindOfClass:NSArray.class]) {
+            NSMutableArray *newData = [NSMutableArray arrayWithCapacity:[(NSArray *)data count]];
+            BOOL dataChanged = NO;
+            for (id element in (NSArray *)data) {
+                id newElement = element;
+                if ([element isKindOfClass:NSDictionary.class]) {
+                    id initial = [(NSDictionary *)element objectForKey:@"initial"];
+                    NSString *fake = nil;
+                    if ([initial isKindOfClass:NSNumber.class]) {
+                        long long initialValue = [(NSNumber *)initial longLongValue];
+                        NSNumber *realFollowersNumber = FBPNumberFromCountString(realFollowers ?: @"");
+                        NSNumber *realFollowingNumber = FBPNumberFromCountString(realFollowing ?: @"");
+                        if (realFollowersNumber && [realFollowersNumber longLongValue] == initialValue &&
+                            fakeFollowers.length) {
+                            fake = fakeFollowers;
+                        } else if (realFollowingNumber && [realFollowingNumber longLongValue] == initialValue &&
+                                   fakeFollowing.length) {
+                            fake = fakeFollowing;
+                        }
+                    } else if ([initial isKindOfClass:NSString.class]) {
+                        if (realFollowers.length && [(NSString *)initial isEqualToString:realFollowers] &&
+                            fakeFollowers.length) {
+                            fake = fakeFollowers;
+                        } else if (realFollowing.length && [(NSString *)initial isEqualToString:realFollowing] &&
+                                   fakeFollowing.length) {
+                            fake = fakeFollowing;
+                        }
+                    }
+                    if (fake) {
+                        NSMutableDictionary *newVar = [(NSDictionary *)element mutableCopy];
+                        id fakeValue = FBPNumberFromCountString(fake) ?: (id)fake;
+                        newVar[@"initial"] = fakeValue;
+                        newElement = newVar;
+                        dataChanged = YES;
+                    }
+                }
+                // Recurse into the element too: variables can nest.
+                newElement = FBPRewriteFollowersDataVariables(newElement, realFollowers, realFollowing,
+                                                              fakeFollowers, fakeFollowing, didRewrite);
+                [newData addObject:newElement];
+            }
+            if (dataChanged) {
+                copy = [dict mutableCopy];
+                copy[@"data"] = newData;
+                if (didRewrite) *didRewrite = YES;
+            }
+        }
+        // Recurse into every value: a payload can carry several
+        // "data" arrays at different depths. The "data" key itself
+        // is skipped here when it was already rewritten above.
+        NSDictionary *base = copy ?: dict;
+        NSMutableDictionary *result = nil;
+        for (id key in [base allKeys]) {
+            if ([key isEqual:@"data"] && copy) continue;
+            id value = [base objectForKey:key];
+            id newValue = FBPRewriteFollowersDataVariables(value, realFollowers, realFollowing,
+                                                           fakeFollowers, fakeFollowing, didRewrite);
+            if (newValue != value) {
+                if (!result) result = [base mutableCopy];
+                result[key] = newValue;
+            }
+        }
+        return result ?: base;
+    }
+    if ([json isKindOfClass:NSArray.class]) {
+        NSMutableArray *copy = nil;
+        NSUInteger index = 0;
+        for (id item in (NSArray *)json) {
+            id newItem = FBPRewriteFollowersDataVariables(item, realFollowers, realFollowing,
+                                                          fakeFollowers, fakeFollowing, didRewrite);
+            if (newItem != item) {
+                if (!copy) copy = [(NSArray *)json mutableCopy];
+                copy[index] = newItem;
+            }
+            index++;
+        }
+        return copy ?: json;
+    }
+    return json;
+}
+
+/// Rewrites a Bloks JSON payload's follower/following numbers at
+/// the data layer, or returns `json` unchanged when the gates do
+/// not hold. The caller passes the result straight to %orig.
+/// Logs one line per own-profile payload that carries a followers
+/// line (flags only, never numbers or names), plus one line per
+/// launch when such a payload fails the name gate — that pair
+/// settles the literal-vs-dynamic question on the first install.
+static id FBPFakeFollowersRewritePayload(id json) {
+    if (!FBPEnabled(FBPKeyFakeFollowers)) return json;
+    NSString *fakeFollowers = [[FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *fakeFollowing = [[FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!fakeFollowers.length && !fakeFollowing.length) return json;
+    NSString *name = FBPVerifiedBadgeTargetName();
+    if (!name) return json;
+    if (![json isKindOfClass:NSDictionary.class] && ![json isKindOfClass:NSArray.class]) return json;
+    BOOL hasName = NO;
+    NSString *realFollowers = nil, *realFollowing = nil;
+    FBPScanFollowersPayload(json, name, &hasName, &realFollowers, &realFollowing);
+    if (!realFollowers.length && !realFollowing.length) return json;
+    if (!hasName) {
+        static BOOL loggedNameGateMiss = NO;
+        if (!loggedNameGateMiss) {
+            loggedNameGateMiss = YES;
+            FBPDiag(@"fakeFollowers", @"payload nameGate=0 skipped=1");
+        }
+        return json;
+    }
+    BOOL literal = NO, dataVar = NO;
+    id rewritten = FBPRewriteFollowersLiteral(json, fakeFollowers, fakeFollowing, &literal);
+    rewritten = FBPRewriteFollowersDataVariables(rewritten, realFollowers, realFollowing,
+                                                 fakeFollowers, fakeFollowing, &dataVar);
+    FBPDiag(@"fakeFollowers", @"payload nameGate=1 literal=%d dataVar=%d",
+            literal ? 1 : 0, dataVar ? 1 : 0);
+    return rewritten;
+}
 
 static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
-    // Fake followers first, independent of the badge toggle: the
-    // subtitle rewrite is its own feature, so a label that is not
-    // the subtitle costs one cheap pattern check here and nothing
-    // more, and the badge checks below still run as before.
-    FBPApplyFakeFollowersToLabel(label);
     // Cheap checks first: the toggle, then the contains-match. Most labels
     // in the app fail one of these and cost nothing more.
     if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) {
@@ -2073,535 +2189,6 @@ static void FBPInlineHolderSetString(FBPInlineHolder *holder, NSAttributedString
     }
 }
 
-/// The font size and colour the subtitle in `view` paints with, for
-/// the fake-followers overlay. The Bloks subtitle exposes no
-/// attributed string, so there is nothing to measure directly; these
-/// are the only places its style survives: a CATextLayer in the
-/// view's layer tree (its font and foregroundColor), a TextKit
-/// storage or a `font` property on the view or a descendant, else
-/// the 15pt secondary-text fallback (Facebook's profile subtitle
-/// size). A height-based guess is deliberately NOT used: a 25pt
-/// subtitle view is a 15pt line with padding, and dividing its
-/// height by 1.15 would overshoot to ~22pt.
-/// Two corrections from the build #32 screenshot, where the fake
-/// line rendered ~19pt against a 15pt real line and ghosted beside
-/// it instead of covering it:
-///   * A CATextLayer ignores `fontSize` when its `font` is a CTFont:
-///     the CTFont's own size is what renders. Copying the CTFont
-///     with `fontSize` (as before) produced a 19pt fake font from
-///     a 15pt CTFont, so the CTFont's size (CTFontGetSize) wins.
-///   * The first CATextLayer in the tree is not necessarily the
-///     subtitle's own: when `displayText` is given, prefer a layer
-///     whose string IS that line, else fall back to the first layer
-///     with a size.
-static void FBPSubtitleStyleForView(UIView *view, NSString *displayText,
-                                    UIFont **outFont, UIColor **outColor) {
-    CATextLayer *firstTextLayer = nil;
-    CATextLayer *matchingTextLayer = nil;
-    NSMutableArray<CALayer *> *layers = [NSMutableArray arrayWithObject:view.layer];
-    NSInteger visited = 0;
-    while (layers.count && visited < 64) {
-        CALayer *layer = layers[0];
-        [layers removeObjectAtIndex:0];
-        visited++;
-        if ([layer isKindOfClass:CATextLayer.class]) {
-            CATextLayer *textLayer = (CATextLayer *)layer;
-            if (!firstTextLayer && textLayer.fontSize > 0) firstTextLayer = textLayer;
-            if (displayText.length && !matchingTextLayer) {
-                NSString *layerString = nil;
-                id s = textLayer.string;
-                if ([s isKindOfClass:NSString.class]) layerString = s;
-                else if ([s isKindOfClass:NSAttributedString.class]) layerString = ((NSAttributedString *)s).string;
-                if (layerString.length &&
-                    ([layerString isEqualToString:displayText] ||
-                     [displayText rangeOfString:layerString].location != NSNotFound ||
-                     [layerString rangeOfString:displayText].location != NSNotFound)) {
-                    matchingTextLayer = textLayer;
-                }
-            }
-            if (matchingTextLayer) break;
-        }
-        for (CALayer *sub in layer.sublayers) [layers addObject:sub];
-    }
-    CATextLayer *textLayer = matchingTextLayer ?: firstTextLayer;
-    if (textLayer) {
-        UIFont *font = nil;
-        CFTypeRef layerFont = textLayer.font;
-        if (layerFont && CFGetTypeID(layerFont) == CTFontGetTypeID()) {
-            // The CTFont's own size is what the layer renders at;
-            // fontSize is ignored for a CTFont-backed layer.
-            font = (__bridge_transfer UIFont *)CTFontCreateCopyWithAttributes(
-                (CTFontRef)layerFont, CTFontGetSize((CTFontRef)layerFont), NULL, NULL);
-        }
-        if (!font && textLayer.fontSize > 0) font = [UIFont systemFontOfSize:textLayer.fontSize];
-        if (font && outFont) *outFont = font;
-        if (outColor && textLayer.foregroundColor) {
-            *outColor = [UIColor colorWithCGColor:textLayer.foregroundColor];
-        }
-        if (font || textLayer.foregroundColor) return;
-    }
-    NSMutableArray<UIView *> *views = [NSMutableArray arrayWithObject:view];
-    visited = 0;
-    while (views.count && visited < 120) {
-        UIView *candidate = views[0];
-        [views removeObjectAtIndex:0];
-        visited++;
-        if ([candidate respondsToSelector:@selector(textStorage)]) {
-            id storage = [(id)candidate textStorage];
-            if ([storage isKindOfClass:NSAttributedString.class] &&
-                ((NSAttributedString *)storage).length > 0) {
-                NSAttributedString *attr = (NSAttributedString *)storage;
-                UIFont *font = FBPFontAtIndex(attr, 0);
-                if (font) {
-                    if (outFont) *outFont = font;
-                    if (outColor) {
-                        id color = [attr attribute:NSForegroundColorAttributeName
-                                           atIndex:0 effectiveRange:NULL];
-                        if ([color isKindOfClass:UIColor.class]) *outColor = color;
-                    }
-                    return;
-                }
-            }
-        }
-        if ([candidate respondsToSelector:@selector(font)]) {
-            UIFont *v = (UIFont *)[(id)candidate font];
-            if ([v isKindOfClass:UIFont.class]) {
-                if (outFont) *outFont = v;
-                return;
-            }
-        }
-        for (UIView *sub in candidate.subviews) [views addObject:sub];
-    }
-    if (outFont) *outFont = [UIFont systemFontOfSize:15];
-    if (outColor) *outColor = [UIColor secondaryLabelColor];
-}
-
-// The overlay for `view` (a subtitle half), if one was placed: kept
-// as an associated object on the view so a re-layout that moves the
-// view still finds its overlay instead of orphaning it. The view
-// retains the overlay; the overlay never retains the view.
-static char kFBPFakeFollowersOverlayKey;
-
-/// The view the followers overlay is attached to: the nearest cell
-/// ancestor's contentView when the subtitle lives in a collection or
-/// table cell (the profile header is a
-/// FBComponentHostingCollectionViewCell), else the subtitle view's
-/// superview. The glyphs are NOT drawn inside the subtitle view's
-/// subtree — Bloks paints them through a text layer attached higher
-/// up the cell — so an overlay that is only frontmost inside the
-/// subtitle view's immediate parent still sits BELOW the real text
-/// (build #32 screenshot: the real "1 ..." shows cleanly on top of
-/// the fake line, the fake glyphs only peeking out where they run
-/// past the real ones). A direct child of the cell's contentView,
-/// brought to front, paints above every layer in the cell.
-static UIView *FBPSubtitleOverlayHostForView(UIView *view) {
-    for (UIView *v = view.superview; v; v = v.superview) {
-        if ([v isKindOfClass:UICollectionViewCell.class] ||
-            [v isKindOfClass:UITableViewCell.class]) {
-            if ([v respondsToSelector:@selector(contentView)]) {
-                UIView *content = [(id)v contentView];
-                if (content) return content;
-            }
-            return v;
-        }
-    }
-    return view.superview;
-}
-
-/// Removes the fake-followers overlay for the subtitle half in
-/// `view`, if one is on its superview: the real number shows again.
-/// Found through the association first, then by frame origin (a
-/// straggler from before the association existed). Logs
-/// class/frame/geometry only, never text.
-static void FBPRemoveFakeFollowersOverlayForView(UIView *view) {
-    UIView *parent = FBPSubtitleOverlayHostForView(view);
-    UILabel *associated = objc_getAssociatedObject(view, &kFBPFakeFollowersOverlayKey);
-    if (associated) {
-        objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, nil,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        if (associated.superview) {
-            [associated removeFromSuperview];
-            FBPDiag(@"fakeFollowers", @"overlay removed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
-                    NSStringFromClass([view class]),
-                    CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
-                    CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
-        }
-    }
-    if (!parent) return;
-    // The overlay lives in the resolved host's coordinates, so the
-    // straggler sweep compares against the view's frame converted
-    // into that host — not view.frame, which is in the immediate
-    // parent's coordinates.
-    CGRect viewFrameInHost = [view convertRect:view.bounds toView:parent];
-    for (UIView *sub in [parent.subviews copy]) {
-        if (sub.tag != kFBPFakeFollowersOverlayTag) continue;
-        if (sub == (UIView *)associated) continue;
-        if (fabs(CGRectGetMinX(sub.frame) - CGRectGetMinX(viewFrameInHost)) > 2.0 ||
-            fabs(CGRectGetMinY(sub.frame) - CGRectGetMinY(viewFrameInHost)) > 2.0) continue;
-        [sub removeFromSuperview];
-        FBPDiag(@"fakeFollowers", @"overlay removed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
-                NSStringFromClass([view class]),
-                CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
-                CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
-    }
-}
-
-/// Covers the subtitle half in `view` with an opaque label showing
-/// `fakeLine` — the WHOLE line with the number replaced, not just
-/// the number. A number-only patch would eat the following word
-/// whenever the fake number is wider than the real one (the user's
-/// "199" over the real "1" would hide the "d" of "dang theo doi");
-/// the whole line reproduces the rest identically, so visually only
-/// the number changes. The label is a subview of the subtitle's
-/// overlay host (FBPSubtitleOverlayHostForView: the cell's
-/// contentView when the subtitle lives in a cell, else the view's
-/// superview), at the view's frame converted into that host — so it
-/// is not clipped to the view's width (a long fake line may run past
-/// it) and it scrolls and dies with the header. The host matters:
-/// the real glyphs are painted by a text layer attached higher up
-/// the cell than the subtitle view's immediate parent, so an overlay
-/// attached there sits below the real text (build #32 ghosting);
-/// a direct child of the cell's contentView, brought to front, is
-/// above every layer in the cell. Font/colour come from the
-/// subtitle's own style when resolvable, else 15pt secondary text;
-/// the backdrop is the nearest non-clear background up the ancestor
-/// chain, so the real number hides behind the same colour the
-/// header paints on. `realLine` is the line the view actually shows
-/// (for the width check below). Repositioned/restyled in place when
-/// the prefs or the layout change. Logs class/frame/geometry only,
-/// never text.
-static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine, NSString *realLine) {
-    UIView *parent = FBPSubtitleOverlayHostForView(view);
-    if (!parent || !fakeLine.length) return;
-    UIFont *font = nil;
-    UIColor *color = nil;
-    FBPSubtitleStyleForView(view, realLine, &font, &color);
-    if (!font) font = [UIFont systemFontOfSize:15];
-    if (!color) color = [UIColor secondaryLabelColor];
-    // Width check (build #32): the view is sized for its real text,
-    // so a resolved font that makes the real line wider than its view
-    // is provably too big — the fake line then renders larger than
-    // the real one and ghosts beside it instead of covering it.
-    // Shrink it to fit, allowing a few points of trailing
-    // side-bearing/rounding slack. Only ever shrinks.
-    if (realLine.length && CGRectGetWidth(view.bounds) > 0) {
-        CGFloat realWidth = ceil([realLine sizeWithAttributes:@{ NSFontAttributeName : font }].width);
-        CGFloat fitWidth = CGRectGetWidth(view.bounds) - 4.0;
-        if (fitWidth > 0 && realWidth > fitWidth) {
-            CGFloat calibratedSize = font.pointSize * fitWidth / realWidth;
-            FBPDiag(@"fakeFollowers", @"overlay font calibrated %@ %.0f -> %.0f viewW=%.0f",
-                    NSStringFromClass([view class]), font.pointSize, calibratedSize,
-                    CGRectGetWidth(view.bounds));
-            font = [font fontWithSize:calibratedSize];
-        }
-    }
-    CGFloat lineWidth = ceil([fakeLine sizeWithAttributes:@{ NSFontAttributeName : font }].width) + 2.0;
-    UIColor *backdrop = nil;
-    for (UIView *v = view; v; v = v.superview) {
-        UIColor *bg = v.backgroundColor;
-        if (bg && ![bg isEqual:UIColor.clearColor]) { backdrop = bg; break; }
-    }
-    if (!backdrop) backdrop = [UIColor systemBackgroundColor];
-    CGRect viewFrameInHost = [view convertRect:view.bounds toView:parent];
-    if (CGRectGetWidth(viewFrameInHost) <= 0 || CGRectGetHeight(viewFrameInHost) <= 0) return;
-    CGRect frame = CGRectMake(CGRectGetMinX(viewFrameInHost), CGRectGetMinY(viewFrameInHost),
-                              lineWidth, CGRectGetHeight(viewFrameInHost));
-    UILabel *overlay = objc_getAssociatedObject(view, &kFBPFakeFollowersOverlayKey);
-    if (overlay && overlay.superview != parent) {
-        [overlay removeFromSuperview];
-        overlay = nil;
-    }
-    if (!overlay) {
-        for (UIView *sub in parent.subviews) {
-            if (sub.tag != kFBPFakeFollowersOverlayTag) continue;
-            if (![sub isKindOfClass:UILabel.class]) continue;
-            if (fabs(CGRectGetMinX(sub.frame) - CGRectGetMinX(frame)) > 2.0 ||
-                fabs(CGRectGetMinY(sub.frame) - CGRectGetMinY(frame)) > 2.0) continue;
-            overlay = (UILabel *)sub;
-            break;
-        }
-    }
-    if (overlay) {
-        BOOL changed = ![overlay.text isEqualToString:fakeLine] ||
-                       !CGRectEqualToRect(overlay.frame, frame) ||
-                       overlay.font.pointSize != font.pointSize ||
-                       ![overlay.font.fontName isEqualToString:font.fontName] ||
-                       ![overlay.textColor isEqual:color] ||
-                       ![overlay.backgroundColor isEqual:backdrop];
-        if (!changed) return;
-        overlay.text = fakeLine;
-        overlay.font = font;
-        overlay.textColor = color;
-        overlay.backgroundColor = backdrop;
-        overlay.frame = frame;
-        [parent bringSubviewToFront:overlay];
-        overlay.layer.zPosition = 1000;
-        objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, overlay,
-                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        FBPDiag(@"fakeFollowers", @"overlay refreshed %@ frame=(%.0f,%.0f,%.0f,%.0f) viewFrame=(%.0f,%.0f,%.0f,%.0f) font=%.0f host=%@",
-                NSStringFromClass([view class]),
-                CGRectGetMinX(frame), CGRectGetMinY(frame),
-                CGRectGetWidth(frame), CGRectGetHeight(frame),
-                CGRectGetMinX(viewFrameInHost), CGRectGetMinY(viewFrameInHost),
-                CGRectGetWidth(viewFrameInHost), CGRectGetHeight(viewFrameInHost),
-                font.pointSize, NSStringFromClass([parent class]));
-        return;
-    }
-    overlay = [[UILabel alloc] initWithFrame:frame];
-    overlay.tag = kFBPFakeFollowersOverlayTag;
-    overlay.text = fakeLine;
-    overlay.font = font;
-    overlay.textColor = color;
-    overlay.backgroundColor = backdrop;
-    overlay.opaque = YES;
-    overlay.numberOfLines = 1;
-    overlay.textAlignment = NSTextAlignmentLeft;
-    overlay.userInteractionEnabled = NO;
-    [parent addSubview:overlay];
-    [parent bringSubviewToFront:overlay];
-    overlay.layer.zPosition = 1000;
-    if (![parent isKindOfClass:UIScrollView.class] &&
-        ![parent isKindOfClass:UICollectionViewCell.class] &&
-        ![parent isKindOfClass:UITableViewCell.class]) {
-        parent.clipsToBounds = NO;
-    }
-    objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, overlay,
-                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    FBPDiag(@"fakeFollowers", @"overlay placed %@ frame=(%.0f,%.0f,%.0f,%.0f) viewFrame=(%.0f,%.0f,%.0f,%.0f) font=%.0f host=%@",
-            NSStringFromClass([view class]),
-            CGRectGetMinX(frame), CGRectGetMinY(frame),
-            CGRectGetWidth(frame), CGRectGetHeight(frame),
-            CGRectGetMinX(viewFrameInHost), CGRectGetMinY(viewFrameInHost),
-            CGRectGetWidth(viewFrameInHost), CGRectGetHeight(viewFrameInHost),
-            font.pointSize, NSStringFromClass([parent class]));
-}
-
-/// Same rewrite for a rich-text view (FBRichTextComponentView) or a
-/// text layer (FBRichTextLayer). Build #28 proved the old version
-/// Plain-text fallback for the followers rewrite (build #30): the
-/// profile subtitle lives in Bloks views (BKBloksFlexboxView /
-/// FoATextKitView) whose text no attributed-string API exposes —
-/// the build #29 log had no follower lines at all, while the badge
-/// still reads the profile name from the same views through
-/// FBPViewDisplayText. So check the view's display text here: a
-/// plain `text` property is rewritten through setText:, a TextKit
-/// storage through its own editing calls, and a text that only lives
-/// in the accessibility label logs `seen` with its source instead
-/// of staying silent. Text fields are never touched. Only called
-/// from FBPApplyFakeFollowersToRichText, after the
-/// attributed-string paths found nothing. The scan visits every
-/// view, so each subtitle half ("1 người theo dõi" and
-/// "1 đang theo dõi", separate views) gets its own call and its own
-/// number replaced independently.
-static void FBPApplyFakeFollowersToPlainText(UIView *view) {
-    if (!view) return;
-    if ([view isKindOfClass:UITextField.class] || [view isKindOfClass:UITextView.class]) return;
-    NSString *displayText = FBPViewDisplayText(view);
-    if (!displayText.length) return;
-    if (!FBPTextHasFollowersLine(displayText)) return;
-    NSArray<NSArray *> *edits = FBPFakeFollowersEdits(displayText);
-    // A plain `text` property whose value is the display text:
-    // rewrite the numbers through its setter.
-    NSString *plainText = nil;
-    if ([view respondsToSelector:@selector(text)]) {
-        id v = [(id)view text];
-        if ([v isKindOfClass:NSString.class]) plainText = v;
-    }
-    if (plainText.length && [plainText isEqualToString:displayText] &&
-        [view respondsToSelector:@selector(setText:)] && edits) {
-        NSString *replaced = FBPStringByApplyingFakeFollowersEdits(plainText, edits);
-        if (replaced) {
-            [(id)view setText:replaced];
-            FBPDiag(@"fakeFollowers", @"replaced plain text %@ frame=(%.0f,%.0f,%.0f,%.0f)",
-                    NSStringFromClass([view class]),
-                    CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
-                    CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
-            return;
-        }
-    }
-    // A TextKit storage whose string is the display text: mutate
-    // the storage and the view re-renders from it.
-    if ([view respondsToSelector:@selector(textStorage)] && edits) {
-        id storage = [(id)view textStorage];
-        if ([storage isKindOfClass:NSMutableAttributedString.class] &&
-            [[(NSAttributedString *)storage string] isEqualToString:displayText]) {
-            NSString *replaced = FBPStringByApplyingFakeFollowersEdits(displayText, edits);
-            if (replaced) {
-                NSMutableAttributedString *s = (NSMutableAttributedString *)storage;
-                [s beginEditing];
-                for (NSArray *edit in edits) [s replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
-                [s endEditing];
-                FBPDiag(@"fakeFollowers", @"replaced text storage %@ frame=(%.0f,%.0f,%.0f,%.0f)",
-                        NSStringFromClass([view class]),
-                        CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
-                        CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
-                return;
-            }
-        }
-    }
-    // No writable path (the Bloks subtitle: the text lives only in
-    // the accessibility label, build #30). Cover it with an opaque
-    // overlay showing the fake line instead of staying silent — see
-    // FBPPlaceFakeFollowersOverlay. Only when the fake line differs
-    // from the real one; when it does not (the fake count already
-    // equals the real one), drop any overlay left from an earlier
-    // count instead. A line carrying BOTH markers is a container's
-    // combined label, not one subtitle half's own line — the halves
-    // carry one marker each, and the scan visits them separately,
-    // so covering the container would put the full line at the
-    // container's origin, which is not where the subtitle starts.
-    // Likewise a real line far wider than its view is not this
-    // view's own line (the view is sized for its text).
-    if (edits) {
-        NSString *replaced = FBPStringByApplyingFakeFollowersEdits(displayText, edits);
-        if (replaced) {
-            BOOL hasFollowersMarker =
-                ([displayText rangeOfString:@"người theo dõi" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [displayText rangeOfString:@"followers" options:NSCaseInsensitiveSearch].location != NSNotFound);
-            BOOL hasFollowingMarker =
-                ([displayText rangeOfString:@"đang theo dõi" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                 [displayText rangeOfString:@"Following" options:NSCaseInsensitiveSearch].location != NSNotFound);
-            if (hasFollowersMarker && hasFollowingMarker) {
-                FBPLogFakeFollowersSeenOnce(view, @"combined");
-                return;
-            }
-            UIFont *measureFont = nil;
-            FBPSubtitleStyleForView(view, displayText, &measureFont, NULL);
-            if (!measureFont) measureFont = [UIFont systemFontOfSize:15];
-            CGFloat realWidth = ceil([displayText sizeWithAttributes:@{ NSFontAttributeName : measureFont }].width);
-            if (realWidth > CGRectGetWidth(view.bounds) * 1.6 + 8.0) {
-                FBPLogFakeFollowersSeenOnce(view, @"wide");
-                return;
-            }
-            FBPPlaceFakeFollowersOverlay(view, replaced, displayText);
-            return;
-        }
-        FBPRemoveFakeFollowersOverlayForView(view);
-    }
-    // The line was reached but there is nothing writable here:
-    // record where the text lives (attr = an attributed string
-    // with no setter, text = a plain property with no setter,
-    // accessibility = label only) so the next log says so.
-    NSString *source = @"accessibility";
-    if ([view respondsToSelector:@selector(attributedText)]) {
-        id v = [(id)view attributedText];
-        if ([v isKindOfClass:NSAttributedString.class] && ((NSAttributedString *)v).length) source = @"attr";
-    }
-    if ([source isEqualToString:@"accessibility"] && [view respondsToSelector:@selector(attributedString)]) {
-        id v = [(id)view attributedString];
-        if ([v isKindOfClass:NSAttributedString.class] && ((NSAttributedString *)v).length) source = @"attr";
-    }
-    if ([source isEqualToString:@"accessibility"] && plainText.length) source = @"text";
-    FBPLogFakeFollowersSeenOnce(view, source);
-}
-
-/// could not see the profile subtitle: it only ever read the
-/// holder's OWN attributed string, but the subtitle lives where the
-/// name does — in a descendant text view or a text layer — so on the
-/// profile header it found nothing and returned silently (no
-/// follower lines in the log at all). Resolve the settable string
-/// the same way the inline badge does: own string, descendant text
-/// view, or text layer, and write back through that holder's
-/// setter. A non-view holder (a layer passed straight from its
-/// setter hook) keeps the old direct read. The shared guard keeps a
-/// write from re-entering its own setter hook.
-static void FBPApplyFakeFollowersToRichText(id holder) {
-    static BOOL applying = NO;
-    if (applying) return;
-    if (!holder) return;
-    // Our own overlay label is already fake: never rewrite it.
-    if ([holder isKindOfClass:UIView.class] && ((UIView *)holder).tag == kFBPFakeFollowersOverlayTag) return;
-    if ([holder isKindOfClass:UIView.class]) {
-        UIView *view = (UIView *)holder;
-        if (FBPViewIsInOwnSettings(view) || FBPViewIsInAlert(view)) return;
-        // Cheap gates first: with the feature off (the default) this
-        // costs two pref reads per view and no hierarchy walk. The
-        // overlay must be removed on these paths too (build #31):
-        // turning the toggle off or clearing the counts has to bring
-        // the real number back, and the overlay is our own view —
-        // nothing else removes it.
-        if (!FBPEnabled(FBPKeyFakeFollowers)) {
-            FBPRemoveFakeFollowersOverlayForView(view);
-            return;
-        }
-        NSString *followerCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount];
-        NSString *followingCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount];
-        if (!followerCount.length && !followingCount.length) {
-            FBPRemoveFakeFollowersOverlayForView(view);
-            return;
-        }
-        FBPInlineHolder inlineHolder;
-        BOOL found = FBPFindInlineHolder(view, @"người theo dõi", &inlineHolder);
-        if (!found) found = FBPFindInlineHolder(view, @"followers", &inlineHolder);
-        if (found) {
-            NSString *text = inlineHolder.attr.string;
-            NSArray<NSArray *> *edits = FBPFakeFollowersEdits(text);
-            if (edits) {
-                NSString *replaced = FBPStringByApplyingFakeFollowersEdits(text, edits);
-                if (replaced) {
-                    NSMutableAttributedString *workingAttr = [inlineHolder.attr mutableCopy];
-                    for (NSArray *edit in edits) {
-                        [workingAttr replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
-                    }
-                    applying = YES;
-                    FBPInlineHolderSetString(&inlineHolder, workingAttr);
-                    applying = NO;
-                    FBPDiag(@"fakeFollowers", @"replaced rich text %@ frame=(%.0f,%.0f,%.0f,%.0f)",
-                            NSStringFromClass([view class]),
-                            CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
-                            CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
-                    return;
-                }
-            }
-            if (FBPTextHasFollowersLine(text)) FBPLogFakeFollowersSeenOnce(view, @"rich");
-            return;
-        }
-        // No settable holder for this view: fall through to the
-        // direct read below, which covers views whose string is only
-        // on the view itself.
-    }
-    NSAttributedString *attr = nil;
-    BOOL useAttributedText = NO;
-    if ([holder respondsToSelector:@selector(attributedText)]) {
-        id v = [(id)holder attributedText];
-        if ([v isKindOfClass:NSAttributedString.class]) { attr = v; useAttributedText = YES; }
-    }
-    if (!attr && [holder respondsToSelector:@selector(attributedString)]) {
-        id v = [(id)holder attributedString];
-        if ([v isKindOfClass:NSAttributedString.class]) attr = v;
-    }
-    if (!attr.length) {
-        // No attributed string anywhere on this holder: try the
-        // plain-text fallback (build #30) for view holders. Layer
-        // holders have no display text to fall back to.
-        if ([holder isKindOfClass:UIView.class]) FBPApplyFakeFollowersToPlainText((UIView *)holder);
-        return;
-    }
-    NSString *text = attr.string;
-    NSArray<NSArray *> *edits = FBPFakeFollowersEdits(text);
-    if (!edits) {
-        if ([holder isKindOfClass:UIView.class] && FBPTextHasFollowersLine(text)) {
-            FBPLogFakeFollowersSeenOnce((UIView *)holder, @"rich-direct");
-        }
-        return;
-    }
-    NSString *replaced = FBPStringByApplyingFakeFollowersEdits(text, edits);
-    if (!replaced) return;
-    NSMutableAttributedString *workingAttr = [attr mutableCopy];
-    for (NSArray *edit in edits) {
-        [workingAttr replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
-    }
-    applying = YES;
-    if (useAttributedText && [holder respondsToSelector:@selector(setAttributedText:)]) {
-        [(id)holder setAttributedText:workingAttr];
-    } else if ([holder respondsToSelector:@selector(setAttributedString:)]) {
-        [(id)holder setAttributedString:workingAttr];
-    }
-    applying = NO;
-    // A layer has no frame log in view terms, so only the class is recorded.
-    FBPDiag(@"fakeFollowers", @"replaced rich text %@", NSStringFromClass([holder class]));
-}
-
 /// Reads the holder's string back after a set, for verification.
 static NSAttributedString *FBPInlineHolderGetString(FBPInlineHolder *holder) {
     if (holder->useLayerStringProperty) {
@@ -3117,9 +2704,8 @@ static void FBPScanWindowForVerifiedBadge(void) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
         if (++visited > 4000) break;
-        // Never scan a badge — or our own followers overlay (its text
-        // is already fake, and it must not be re-matched or re-written).
-        if (view.tag == kFBPVerifiedBadgeTag || view.tag == kFBPFakeFollowersOverlayTag) continue;
+        // Never scan a badge.
+        if (view.tag == kFBPVerifiedBadgeTag) continue;
         // The tweak's own settings UI: the self-test badge lives here and
         // the rows show the stored name — never scan or sweep this subtree.
         // NOTE: this must be the tweak-class check, NOT containsString:@"FBP":
@@ -3138,12 +2724,6 @@ static void FBPScanWindowForVerifiedBadge(void) {
         // through, because the root IS the tree.
         if (view != window && !view.window) continue;
 
-        // The profile subtitle line ("1 người theo dõi · ...") is
-        // rewritten here too, so a toggle turned on after the text
-        // landed still takes effect on the next scan pass. This sits
-        // outside the badge-toggle chain below on purpose: the
-        // followers toggle is independent of the badge toggle.
-        FBPApplyFakeFollowersToRichText(view);
 
         if (!target) {
             // Cleanup-only pass: no matching, just sweep stale badges below.
@@ -3341,18 +2921,6 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
     FBPRequestVerifiedBadgeScan();
 }
 
-- (void)prepareForReuse {
-    %orig;
-    // An overlay attached to this cell's contentView (the fake
-    // followers subtitle patch) must not linger when the cell is
-    // reused for other content.
-    for (UIView *host in @[ self.contentView, self ]) {
-        for (UIView *sub in [host.subviews copy]) {
-            if (sub.tag == kFBPFakeFollowersOverlayTag) [sub removeFromSuperview];
-        }
-    }
-}
-
 %end
 
 // The header text arrives asynchronously: the cell mounts and lays out
@@ -3377,14 +2945,12 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
     %orig;
     FBPAttachBadgeForViewIfMatch((UIView *)self);
     FBPRequestVerifiedBadgeScan();
-    FBPApplyFakeFollowersToRichText((id)self);
 }
 
 - (void)setAttributedText:(NSAttributedString *)attributedText {
     %orig;
     FBPAttachBadgeForViewIfMatch((UIView *)self);
     FBPRequestVerifiedBadgeScan();
-    FBPApplyFakeFollowersToRichText((id)self);
 }
 
 // Root cause 17, continued: same window gap as the UILabel hook
@@ -3413,7 +2979,6 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
     id delegate = [(id)self delegate];
     if ([delegate isKindOfClass:UIView.class]) FBPAttachBadgeForViewIfMatch((UIView *)delegate);
     FBPRequestVerifiedBadgeScan();
-    FBPApplyFakeFollowersToRichText((id)self);
 }
 
 %end
@@ -3443,6 +3008,25 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     FBPRequestVerifiedBadgeScan();
+}
+
+%end
+
+// Fake followers, data layer (build #34): the profile subtitle is
+// server-driven Bloks JSON, so rewrite the numbers in the payload
+// before the tree is built. BKBloksTrustedPayload lives in
+// FBSharedFramework; hooking -initWithVerifiedDeserializedJSONPayload:
+// rewrites the JSON once per tree and the subtitle renders the fake
+// numbers natively — no text is ever painted over. Only the JSON
+// init is hooked: initWithData: / initWithData:error: /
+// initWithRoot: take already-built trees, so there is nothing to
+// rewrite there. If this selector does not exist on the installed
+// Facebook build, %init logs and the hook is a no-op.
+%hook BKBloksTrustedPayload
+
+- (instancetype)initWithVerifiedDeserializedJSONPayload:(id)payload {
+    id rewritten = FBPFakeFollowersRewritePayload(payload);
+    return %orig(rewritten);
 }
 
 %end
