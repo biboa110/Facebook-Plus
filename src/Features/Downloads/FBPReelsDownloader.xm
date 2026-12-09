@@ -13,6 +13,9 @@
 #import <Photos/Photos.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
+
+extern void FBPReelsOverlayReassert(void);
+extern void FBPReelsOverlayApply(UIView *root);
 #import <objc/message.h>
 #import <substrate.h>
 #import <stdint.h>
@@ -119,6 +122,14 @@ static UIView *FBPOverlayForSidebar(UIView *sidebar) {
         view = view.superview;
     }
     return nil;
+}
+
+// The view the floating buttons live in: the wrapper that holds the Reel's
+// overlay. Parked there, the buttons are covered by any screen pushed over Reels
+// (an author's profile) exactly like Facebook's own like/comment/share, and they
+// stay up in cinema mode, which hides the overlay itself and not its siblings.
+static UIView *FBPButtonHostForSidebar(UIView *sidebar) {
+    return FBPOverlayForSidebar(sidebar).superview;
 }
 
 // Hide the overlay container of every Reel currently laid out in this window.
@@ -1666,6 +1677,26 @@ static BOOL FBPPlusSettingsIsPresented(UIWindow *window) {
         FBPHideOverlaysForWindow(window);
     }
 
+    // The pieces of Facebook's own chrome the user switched off. ComponentKit
+    // re-shows them on every re-mount, so they are re-asserted here rather than
+    // only where they are first found.
+    FBPReelsOverlayReassert();
+
+    // The search capsule arrives when its suggestion does, which can be seconds
+    // after the reel mounted, so re-asserting what is already found is not
+    // enough: look again twice a second. The walk is a few dozen views.
+    static NSInteger sweepCountdown = 0;
+    if (--sweepCountdown <= 0) {
+        // Every third frame: the capsule is mounted visible, so the gap
+        // between it appearing and being found is what the eye catches.
+        sweepCountdown = 3;
+        for (UIView *sidebar in gSidebars.allObjects) {
+            if (sidebar.window == window) {
+                FBPReelsOverlayApply(FBPOverlayForSidebar(sidebar));
+            }
+        }
+    }
+
     CGFloat viewportMidY = CGRectGetMidY(window.bounds);
     UIView *bestSidebar = nil;
     CGRect bestButtonFrame = CGRectZero;
@@ -1754,6 +1785,9 @@ static BOOL FBPPlusSettingsIsPresented(UIWindow *window) {
     }
 
     if (!self.hasLastCandidateFrame || self.lastSidebar != bestSidebar) {
+        // A different reel: its chrome was mounted after the container last
+        // laid out, so the switched-off pieces have to be found again.
+        FBPReelsOverlayApply(FBPOverlayForSidebar(bestSidebar));
         self.lastSidebar = bestSidebar;
         self.lastCandidateFrame = bestButtonFrame;
         self.hasLastCandidateFrame = YES;
@@ -1782,19 +1816,23 @@ static BOOL FBPPlusSettingsIsPresented(UIWindow *window) {
      * hidden. The toggle sits one slot directly above the download button.
      */
     if (self.stableFrames >= 5) {
-        CGRect base = CGRectIntegral(bestButtonFrame);
+        UIView *host = FBPButtonHostForSidebar(bestSidebar) ?: window;
+        CGRect base = CGRectIntegral([host convertRect:bestButtonFrame
+                                              fromView:nil]);
 
         if (download) {
+            if (download.superview != host) [host addSubview:download];
             download.frame = base;
-            [window bringSubviewToFront:download];
+            [host bringSubviewToFront:download];
             [self setButton:download visible:YES];
         }
 
         if (toggle) {
+            if (toggle.superview != host) [host addSubview:toggle];
             CGRect toggleFrame = base;
             toggleFrame.origin.y -= (base.size.height + kFBPButtonGap);
             toggle.frame = CGRectIntegral(toggleFrame);
-            [window bringSubviewToFront:toggle];
+            [host bringSubviewToFront:toggle];
             [self setButton:toggle visible:YES];
         }
     }

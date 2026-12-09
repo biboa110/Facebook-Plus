@@ -188,6 +188,8 @@
 "row.feedlike.title" = "「いいね！」を確認";
 "row.fonts.desc" = "アプリの文字フォントを変更します。";
 "row.fonts.title" = "フォント";
+"row.glasstabbar.desc" = "タブバー背後の不透明なピルを、iOS 26 が描く曇りガラスに置き換えます。それ以前のバージョンでは不透明なバーのままです。";
+"row.glasstabbar.title" = "Liquid Glass タブバー";
 "row.hidesidebaralsometa.title" = "「Metaのその他の製品」を非表示";
 "row.hidesidebarupgrades.title" = "アップグレードを非表示";
 "row.language.title" = "言語";
@@ -215,8 +217,14 @@
 "row.norecs.desc" = "アルゴリズムによるおすすめ投稿を非表示にします。";
 "row.norecs.title" = "おすすめを削除";
 "row.noreels.title" = "フィードからリールを削除";
+"row.noreelscards.desc" = "リールの合間に出る全画面カードを隠します: 友達リクエスト、おすすめ、マーケットプレイス、ゲーム。";
+"row.noreelscards.title" = "Reels のカードを削除";
+"row.noreelsfollow.desc" = "リール投稿者の名前の横にあるフォローボタンを隠します。";
+"row.noreelsfollow.title" = "フォローボタンを削除";
 "row.noreelsrecommended.desc" = "リール間に表示される全画面の「おすすめ」カードを非表示にします。";
 "row.noreelsrecommended.title" = "Reels のおすすめカードを非表示";
+"row.noreelssearchbar.desc" = "リールの説明の下に出る検索候補バーを隠します。";
+"row.noreelssearchbar.title" = "Reels の検索バーを削除";
 "row.nostories.desc" = "フィード内の単体ストーリーズカードやおすすめを非表示にします。";
 "row.nostories.title" = "フィードからストーリーズを削除";
 "row.nostorypymk.desc" = "ストーリートレイから「知り合いかも」を削除します。";
@@ -230,6 +238,8 @@
 "row.oled.title" = "OLED ダークモード";
 "row.oleddividers.desc" = "OLEDモードで投稿間の薄い線を残します。オフにするとフィード全体が黒になります。";
 "row.oleddividers.title" = "投稿の区切り線を表示";
+"row.oledgreydiag.desc" = "OLED がグレーのままにした大きな領域を、バグ報告用に記録します。診断ビルドのみ。";
+"row.oledgreydiag.title" = "グレーの領域をログに記録";
 "row.plusmode.desc" = "Plus機能の解放方法です。片方で動作しない場合はもう片方をお試しください。";
 "row.plusmode.direct" = "直接フック";
 "row.plusmode.title" = "解除方法";
@@ -241,6 +251,10 @@
 
 
 "save.photos.denied" = "「写真」に追加するには Facebook Plus の許可が必要です。「設定」でオンにしてください。";
+
+
+"search.empty" = "一致するものはありません。";
+"search.placeholder" = "設定を検索";
 
 
 "toast.cacheCleared" = "キャッシュを消去しました";

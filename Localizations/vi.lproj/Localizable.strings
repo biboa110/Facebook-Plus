@@ -226,6 +226,8 @@
 "row.feedlike.title" = "Xác nhận lượt thích";
 "row.fonts.desc" = "Đổi phông chữ văn bản của ứng dụng.";
 "row.fonts.title" = "Phông chữ";
+"row.glasstabbar.desc" = "Thay viên thuốc đặc phía sau thanh tab bằng lớp kính mờ mà iOS 26 vẽ. Các phiên bản cũ hơn vẫn giữ thanh đặc.";
+"row.glasstabbar.title" = "Thanh tab Liquid Glass";
 "row.hidesidebaralsometa.title" = "Ẩn “Sản phẩm khác từ Meta”";
 "row.hidesidebarupgrades.title" = "Ẩn nâng cấp";
 "row.language.title" = "Ngôn ngữ";
@@ -253,8 +255,14 @@
 "row.norecs.desc" = "Ẩn các bài viết được đề xuất theo thuật toán.";
 "row.norecs.title" = "Xóa đề xuất";
 "row.noreels.title" = "Xóa Reels khỏi bảng tin";
+"row.noreelscards.desc" = "Ẩn những thẻ chiếm trọn màn hình giữa các reel: lời mời kết bạn, gợi ý, Marketplace và trò chơi.";
+"row.noreelscards.title" = "Bỏ các thẻ trong Reels";
+"row.noreelsfollow.desc" = "Ẩn nút Theo dõi bên cạnh tên người đăng reel.";
+"row.noreelsfollow.title" = "Bỏ nút Theo dõi";
 "row.noreelsrecommended.desc" = "Ẩn thẻ toàn màn hình “Được đề xuất” giữa các thước phim Reels.";
 "row.noreelsrecommended.title" = "Ẩn thẻ Đề xuất trong Reels";
+"row.noreelssearchbar.desc" = "Ẩn thanh gợi ý tìm kiếm bên dưới phần mô tả của reel.";
+"row.noreelssearchbar.title" = "Bỏ thanh tìm kiếm trong Reels";
 "row.nostories.desc" = "Ẩn các thẻ tin đơn lẻ và gợi ý tin khỏi bảng tin.";
 "row.nostories.title" = "Xóa tin khỏi bảng tin";
 "row.nostorypymk.desc" = "Xóa mục “Những người bạn có thể biết” khỏi khay tin story.";
@@ -268,6 +276,8 @@
 "row.oled.title" = "Chế độ tối OLED";
 "row.oleddividers.desc" = "Giữ các đường mảnh giữa các bài viết ở chế độ OLED. Tắt để có bảng tin đen hoàn toàn.";
 "row.oleddividers.title" = "Hiện đường phân cách bài viết";
+"row.oledgreydiag.desc" = "Ghi lại những vùng lớn mà OLED để lại màu xám, phục vụ báo cáo lỗi. Chỉ có trong bản chẩn đoán.";
+"row.oledgreydiag.title" = "Ghi lại các vùng xám";
 "row.plusmode.desc" = "Cách mở khóa các tính năng Plus. Nếu cách này không hiệu quả, hãy thử cách còn lại.";
 "row.plusmode.direct" = "Hook trực tiếp";
 "row.plusmode.title" = "Cách mở khóa";
@@ -279,6 +289,10 @@
 
 
 "save.photos.denied" = "Facebook Plus cần quyền để thêm vào Ảnh. Hãy bật trong Cài đặt.";
+
+
+"search.empty" = "Không có gì khớp.";
+"search.placeholder" = "Tìm trong cài đặt";
 
 
 "toast.cacheCleared" = "Đã xóa bộ nhớ đệm";

@@ -188,6 +188,8 @@
 "row.feedlike.title" = "Beğenileri Onayla";
 "row.fonts.desc" = "Uygulamanın metin yazı tipini değiştirir.";
 "row.fonts.title" = "Yazı Tipi";
+"row.glasstabbar.desc" = "Sekme çubuğunun arkasındaki opak kapsülü, iOS 26'nın çizdiği buzlu camla değiştirir. Daha eski sürümlerde opak çubuk kalır.";
+"row.glasstabbar.title" = "Liquid Glass Sekme Çubuğu";
 "row.hidesidebaralsometa.title" = "“Meta'dan Diğer Ürünler”i Gizle";
 "row.hidesidebarupgrades.title" = "Yükseltmeleri Gizle";
 "row.language.title" = "Dil";
@@ -215,8 +217,14 @@
 "row.norecs.desc" = "Algoritmanın önerdiği gönderileri gizler.";
 "row.norecs.title" = "Önerileri Kaldır";
 "row.noreels.title" = "Akıştan Reels'ı Kaldır";
+"row.noreelscards.desc" = "Reel'ler arasına giren tam ekran kartları gizler: arkadaşlık istekleri, öneriler, Pazar Yeri ve oyunlar.";
+"row.noreelscards.title" = "Reels Kartlarını Kaldır";
+"row.noreelsfollow.desc" = "Reel sahibinin adının yanındaki Takip Et düğmesini gizler.";
+"row.noreelsfollow.title" = "Takip Et Düğmesini Kaldır";
 "row.noreelsrecommended.desc" = "Reels videoları arasında gösterilen tam ekran “Önerilen” kartını gizler.";
 "row.noreelsrecommended.title" = "Reels önerilen kartını kaldır";
+"row.noreelssearchbar.desc" = "Bir reel'in açıklamasının altındaki arama önerisi çubuğunu gizler.";
+"row.noreelssearchbar.title" = "Reels Arama Çubuğunu Kaldır";
 "row.nostories.desc" = "Akıştaki tekil hikâye kartlarını ve önerileri gizler.";
 "row.nostories.title" = "Akıştan Hikâyeleri Kaldır";
 "row.nostorypymk.desc" = "Hikaye çubuğundan “Tanıyor olabileceğin kişiler” kısmını kaldırır.";
@@ -230,6 +238,8 @@
 "row.oled.title" = "OLED Karanlık Mod";
 "row.oleddividers.desc" = "OLED modunda gönderiler arasındaki ince çizgileri korur. Tamamen siyah bir akış için kapatın.";
 "row.oleddividers.title" = "Gönderi ayırıcılarını göster";
+"row.oledgreydiag.desc" = "OLED'in gri bıraktığı büyük yüzeyleri hata bildirimleri için günlüğe alır. Yalnızca tanılama derlemelerinde.";
+"row.oledgreydiag.title" = "Gri Yüzeyleri Günlüğe Al";
 "row.plusmode.desc" = "Plus özelliklerinin açılma yöntemi. Biri çalışmazsa diğerini deneyin.";
 "row.plusmode.direct" = "Doğrudan hook";
 "row.plusmode.title" = "Kilit Açma Yöntemi";
@@ -241,6 +251,10 @@
 
 
 "save.photos.denied" = "Facebook Plus’ın Fotoğraflar’a ekleme izni gerekiyor. Ayarlar’dan açın.";
+
+
+"search.empty" = "Eşleşen bir şey yok.";
+"search.placeholder" = "Ayarlarda ara";
 
 
 "toast.cacheCleared" = "Önbellek temizlendi";

@@ -188,6 +188,8 @@
 "row.feedlike.title" = "Confirmer les J’aime";
 "row.fonts.desc" = "Change la police du texte de l’app.";
 "row.fonts.title" = "Police";
+"row.glasstabbar.desc" = "Remplace la capsule opaque derrière la barre d'onglets par le verre dépoli dessiné par iOS 26. Les versions plus anciennes conservent la barre opaque.";
+"row.glasstabbar.title" = "Barre d'onglets Liquid Glass";
 "row.hidesidebaralsometa.title" = "Masquer “Autres produits Meta”";
 "row.hidesidebarupgrades.title" = "Masquer les mises à niveau";
 "row.language.title" = "Langue";
@@ -215,8 +217,14 @@
 "row.norecs.desc" = "Masque les publications suggérées par l’algorithme.";
 "row.norecs.title" = "Supprimer les recommandations";
 "row.noreels.title" = "Supprimer les Reels du fil";
+"row.noreelscards.desc" = "Masque les cartes plein écran entre les Reels : demandes d'amis, suggestions, Marketplace et jeux.";
+"row.noreelscards.title" = "Supprimer les cartes des Reels";
+"row.noreelsfollow.desc" = "Masque le bouton S'abonner à côté du nom de l'auteur du Reel.";
+"row.noreelsfollow.title" = "Supprimer le bouton S'abonner";
 "row.noreelsrecommended.desc" = "Masque la carte plein écran “Recommandé” affichée entre les Reels.";
 "row.noreelsrecommended.title" = "Masquer la carte recommandée des Reels";
+"row.noreelssearchbar.desc" = "Masque la barre de suggestions de recherche sous la description d'un Reel.";
+"row.noreelssearchbar.title" = "Supprimer la barre de recherche des Reels";
 "row.nostories.desc" = "Masque les cartes de story individuelles et les recommandations du fil.";
 "row.nostories.title" = "Supprimer les stories du fil";
 "row.nostorypymk.desc" = "Supprime “Vous connaissez peut-être” de la barre des stories.";
@@ -230,6 +238,8 @@
 "row.oled.title" = "Mode sombre OLED";
 "row.oleddividers.desc" = "Garde les fines lignes entre les publications en mode OLED. Désactivez pour un fil entièrement noir.";
 "row.oleddividers.title" = "Afficher les séparateurs de publications";
+"row.oledgreydiag.desc" = "Journalise les grandes surfaces laissées en gris par OLED, pour les rapports de bug. Uniquement dans les versions de diagnostic.";
+"row.oledgreydiag.title" = "Journaliser les surfaces grises";
 "row.plusmode.desc" = "Mode de déverrouillage de Plus. Si l'un ne fonctionne pas, essayez l'autre.";
 "row.plusmode.direct" = "Hook direct";
 "row.plusmode.title" = "Méthode de déblocage";
@@ -241,6 +251,10 @@
 
 
 "save.photos.denied" = "Facebook Plus a besoin de l’autorisation d’ajouter à Photos. Activez-la dans Réglages.";
+
+
+"search.empty" = "Aucun résultat.";
+"search.placeholder" = "Rechercher dans les réglages";
 
 
 "toast.cacheCleared" = "Cache vidé";

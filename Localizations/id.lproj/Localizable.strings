@@ -188,6 +188,8 @@
 "row.feedlike.title" = "Konfirmasi Suka";
 "row.fonts.desc" = "Ubah font teks aplikasi.";
 "row.fonts.title" = "Jenis Huruf";
+"row.glasstabbar.desc" = "Mengganti pil pekat di belakang bilah tab dengan kaca beku yang digambar iOS 26. Versi lama tetap memakai bilah pekat.";
+"row.glasstabbar.title" = "Bilah Tab Liquid Glass";
 "row.hidesidebaralsometa.title" = "Sembunyikan “Juga dari Meta”";
 "row.hidesidebarupgrades.title" = "Sembunyikan Peningkatan";
 "row.language.title" = "Bahasa";
@@ -215,8 +217,14 @@
 "row.norecs.desc" = "Menyembunyikan postingan yang disarankan algoritma.";
 "row.norecs.title" = "Hapus Rekomendasi";
 "row.noreels.title" = "Hapus Reels dari Feed";
+"row.noreelscards.desc" = "Menyembunyikan kartu satu layar penuh di antara reel: permintaan pertemanan, saran, Marketplace, dan game.";
+"row.noreelscards.title" = "Hapus Kartu Reels";
+"row.noreelsfollow.desc" = "Menyembunyikan tombol Ikuti di samping nama pembuat reel.";
+"row.noreelsfollow.title" = "Hapus Tombol Ikuti";
 "row.noreelsrecommended.desc" = "Sembunyikan kartu layar penuh “Direkomendasikan” di antara Reels.";
 "row.noreelsrecommended.title" = "Hapus kartu Rekomendasi Reels";
+"row.noreelssearchbar.desc" = "Menyembunyikan bilah saran pencarian di bawah deskripsi reel.";
+"row.noreelssearchbar.title" = "Hapus Bilah Pencarian Reels";
 "row.nostories.desc" = "Menyembunyikan kartu story tunggal dan rekomendasi dari feed.";
 "row.nostories.title" = "Hapus Story dari Feed";
 "row.nostorypymk.desc" = "Hapus “orang yang mungkin Anda kenal” dari deretan cerita.";
@@ -230,6 +238,8 @@
 "row.oled.title" = "Mode Gelap OLED";
 "row.oleddividers.desc" = "Mempertahankan garis tipis antar postingan di mode OLED. Matikan untuk feed sepenuhnya hitam.";
 "row.oleddividers.title" = "Tampilkan Pembatas Postingan";
+"row.oledgreydiag.desc" = "Mencatat permukaan besar yang dibiarkan kelabu oleh OLED, untuk laporan bug. Hanya pada build diagnostik.";
+"row.oledgreydiag.title" = "Catat Permukaan Kelabu";
 "row.plusmode.desc" = "Metode membuka fitur Plus. Jika salah satu tidak berhasil, coba yang lain.";
 "row.plusmode.direct" = "Hook langsung";
 "row.plusmode.title" = "Metode Buka";
@@ -241,6 +251,10 @@
 
 
 "save.photos.denied" = "Facebook Plus perlu izin untuk menambah ke Foto. Aktifkan di Pengaturan.";
+
+
+"search.empty" = "Tidak ada yang cocok.";
+"search.placeholder" = "Cari pengaturan";
 
 
 "toast.cacheCleared" = "Cache dibersihkan";

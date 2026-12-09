@@ -31,6 +31,7 @@ FacebookPlus_FILES = \
 	src/UI/Sheet/FBPSheetPresenter.m \
 	src/UI/Sheet/FBPSheetController.m \
 	src/UI/Sheet/FBPDetentPresentationController.m \
+	src/Settings/FBPSearchBar.m \
 	src/Settings/FBPSettingsController.m \
 	src/Features/Onboarding/FBPWelcomeController.m \
 	src/Features/AppIcons/FBPAppIconController.m \
@@ -39,9 +40,11 @@ FacebookPlus_FILES = \
 	src/Features/Feed/FBPFeedHooks.xm \
 	src/Features/Feed/FBPFeedSurveyHooks.xm \
 	src/Features/Ads/FBPAdsHooks.xm \
+	src/Features/Audio/FBPBackgroundMusic.xm \
 	src/Features/Comments/FBPCommentHooks.xm \
 	src/Features/Reels/FBPReelsSurveyHooks.xm \
 	src/Features/Reels/FBPReelsMidCardHooks.xm \
+	src/Features/Reels/FBPReelsOverlayHooks.xm \
 	src/Features/Stories/FBPStoryHooks.xm \
 	src/Features/Sidebar/FBPSidebarHooks.xm \
 	src/Features/Confirmation/FBPConfirmHooks.xm \
