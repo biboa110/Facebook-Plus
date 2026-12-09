@@ -2077,13 +2077,27 @@ static void FBPInlineHolderSetString(FBPInlineHolder *holder, NSAttributedString
 /// the fake-followers overlay. The Bloks subtitle exposes no
 /// attributed string, so there is nothing to measure directly; these
 /// are the only places its style survives: a CATextLayer in the
-/// view's layer tree (its fontSize and foregroundColor), a TextKit
+/// view's layer tree (its font and foregroundColor), a TextKit
 /// storage or a `font` property on the view or a descendant, else
 /// the 15pt secondary-text fallback (Facebook's profile subtitle
 /// size). A height-based guess is deliberately NOT used: a 25pt
 /// subtitle view is a 15pt line with padding, and dividing its
 /// height by 1.15 would overshoot to ~22pt.
-static void FBPSubtitleStyleForView(UIView *view, UIFont **outFont, UIColor **outColor) {
+/// Two corrections from the build #32 screenshot, where the fake
+/// line rendered ~19pt against a 15pt real line and ghosted beside
+/// it instead of covering it:
+///   * A CATextLayer ignores `fontSize` when its `font` is a CTFont:
+///     the CTFont's own size is what renders. Copying the CTFont
+///     with `fontSize` (as before) produced a 19pt fake font from
+///     a 15pt CTFont, so the CTFont's size (CTFontGetSize) wins.
+///   * The first CATextLayer in the tree is not necessarily the
+///     subtitle's own: when `displayText` is given, prefer a layer
+///     whose string IS that line, else fall back to the first layer
+///     with a size.
+static void FBPSubtitleStyleForView(UIView *view, NSString *displayText,
+                                    UIFont **outFont, UIColor **outColor) {
+    CATextLayer *firstTextLayer = nil;
+    CATextLayer *matchingTextLayer = nil;
     NSMutableArray<CALayer *> *layers = [NSMutableArray arrayWithObject:view.layer];
     NSInteger visited = 0;
     while (layers.count && visited < 64) {
@@ -2092,22 +2106,39 @@ static void FBPSubtitleStyleForView(UIView *view, UIFont **outFont, UIColor **ou
         visited++;
         if ([layer isKindOfClass:CATextLayer.class]) {
             CATextLayer *textLayer = (CATextLayer *)layer;
-            if (textLayer.fontSize > 0) {
-                UIFont *font = nil;
-                CFTypeRef layerFont = textLayer.font;
-                if (layerFont && CFGetTypeID(layerFont) == CTFontGetTypeID()) {
-                    font = (__bridge_transfer UIFont *)CTFontCreateCopyWithAttributes(
-                        (CTFontRef)layerFont, textLayer.fontSize, NULL, NULL);
+            if (!firstTextLayer && textLayer.fontSize > 0) firstTextLayer = textLayer;
+            if (displayText.length && !matchingTextLayer) {
+                NSString *layerString = nil;
+                id s = textLayer.string;
+                if ([s isKindOfClass:NSString.class]) layerString = s;
+                else if ([s isKindOfClass:NSAttributedString.class]) layerString = ((NSAttributedString *)s).string;
+                if (layerString.length &&
+                    ([layerString isEqualToString:displayText] ||
+                     [displayText rangeOfString:layerString].location != NSNotFound ||
+                     [layerString rangeOfString:displayText].location != NSNotFound)) {
+                    matchingTextLayer = textLayer;
                 }
-                if (!font) font = [UIFont systemFontOfSize:textLayer.fontSize];
-                if (outFont) *outFont = font;
-                if (outColor && textLayer.foregroundColor) {
-                    *outColor = [UIColor colorWithCGColor:textLayer.foregroundColor];
-                }
-                return;
             }
+            if (matchingTextLayer) break;
         }
         for (CALayer *sub in layer.sublayers) [layers addObject:sub];
+    }
+    CATextLayer *textLayer = matchingTextLayer ?: firstTextLayer;
+    if (textLayer) {
+        UIFont *font = nil;
+        CFTypeRef layerFont = textLayer.font;
+        if (layerFont && CFGetTypeID(layerFont) == CTFontGetTypeID()) {
+            // The CTFont's own size is what the layer renders at;
+            // fontSize is ignored for a CTFont-backed layer.
+            font = (__bridge_transfer UIFont *)CTFontCreateCopyWithAttributes(
+                (CTFontRef)layerFont, CTFontGetSize((CTFontRef)layerFont), NULL, NULL);
+        }
+        if (!font && textLayer.fontSize > 0) font = [UIFont systemFontOfSize:textLayer.fontSize];
+        if (font && outFont) *outFont = font;
+        if (outColor && textLayer.foregroundColor) {
+            *outColor = [UIColor colorWithCGColor:textLayer.foregroundColor];
+        }
+        if (font || textLayer.foregroundColor) return;
     }
     NSMutableArray<UIView *> *views = [NSMutableArray arrayWithObject:view];
     visited = 0;
@@ -2151,13 +2182,39 @@ static void FBPSubtitleStyleForView(UIView *view, UIFont **outFont, UIColor **ou
 // retains the overlay; the overlay never retains the view.
 static char kFBPFakeFollowersOverlayKey;
 
+/// The view the followers overlay is attached to: the nearest cell
+/// ancestor's contentView when the subtitle lives in a collection or
+/// table cell (the profile header is a
+/// FBComponentHostingCollectionViewCell), else the subtitle view's
+/// superview. The glyphs are NOT drawn inside the subtitle view's
+/// subtree — Bloks paints them through a text layer attached higher
+/// up the cell — so an overlay that is only frontmost inside the
+/// subtitle view's immediate parent still sits BELOW the real text
+/// (build #32 screenshot: the real "1 ..." shows cleanly on top of
+/// the fake line, the fake glyphs only peeking out where they run
+/// past the real ones). A direct child of the cell's contentView,
+/// brought to front, paints above every layer in the cell.
+static UIView *FBPSubtitleOverlayHostForView(UIView *view) {
+    for (UIView *v = view.superview; v; v = v.superview) {
+        if ([v isKindOfClass:UICollectionViewCell.class] ||
+            [v isKindOfClass:UITableViewCell.class]) {
+            if ([v respondsToSelector:@selector(contentView)]) {
+                UIView *content = [(id)v contentView];
+                if (content) return content;
+            }
+            return v;
+        }
+    }
+    return view.superview;
+}
+
 /// Removes the fake-followers overlay for the subtitle half in
 /// `view`, if one is on its superview: the real number shows again.
 /// Found through the association first, then by frame origin (a
 /// straggler from before the association existed). Logs
 /// class/frame/geometry only, never text.
 static void FBPRemoveFakeFollowersOverlayForView(UIView *view) {
-    UIView *parent = view.superview;
+    UIView *parent = FBPSubtitleOverlayHostForView(view);
     UILabel *associated = objc_getAssociatedObject(view, &kFBPFakeFollowersOverlayKey);
     if (associated) {
         objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, nil,
@@ -2171,11 +2228,16 @@ static void FBPRemoveFakeFollowersOverlayForView(UIView *view) {
         }
     }
     if (!parent) return;
+    // The overlay lives in the resolved host's coordinates, so the
+    // straggler sweep compares against the view's frame converted
+    // into that host — not view.frame, which is in the immediate
+    // parent's coordinates.
+    CGRect viewFrameInHost = [view convertRect:view.bounds toView:parent];
     for (UIView *sub in [parent.subviews copy]) {
         if (sub.tag != kFBPFakeFollowersOverlayTag) continue;
         if (sub == (UIView *)associated) continue;
-        if (fabs(CGRectGetMinX(sub.frame) - CGRectGetMinX(view.frame)) > 2.0 ||
-            fabs(CGRectGetMinY(sub.frame) - CGRectGetMinY(view.frame)) > 2.0) continue;
+        if (fabs(CGRectGetMinX(sub.frame) - CGRectGetMinX(viewFrameInHost)) > 2.0 ||
+            fabs(CGRectGetMinY(sub.frame) - CGRectGetMinY(viewFrameInHost)) > 2.0) continue;
         [sub removeFromSuperview];
         FBPDiag(@"fakeFollowers", @"overlay removed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
                 NSStringFromClass([view class]),
@@ -2190,23 +2252,49 @@ static void FBPRemoveFakeFollowersOverlayForView(UIView *view) {
 /// whenever the fake number is wider than the real one (the user's
 /// "199" over the real "1" would hide the "d" of "dang theo doi");
 /// the whole line reproduces the rest identically, so visually only
-/// the number changes. The label is a subview of the subtitle
-/// view's superview at the view's own frame, so it is not clipped
-/// to the view's width (a long fake line may run past it) and it
-/// scrolls and dies with the header. Font/colour come from the
+/// the number changes. The label is a subview of the subtitle's
+/// overlay host (FBPSubtitleOverlayHostForView: the cell's
+/// contentView when the subtitle lives in a cell, else the view's
+/// superview), at the view's frame converted into that host — so it
+/// is not clipped to the view's width (a long fake line may run past
+/// it) and it scrolls and dies with the header. The host matters:
+/// the real glyphs are painted by a text layer attached higher up
+/// the cell than the subtitle view's immediate parent, so an overlay
+/// attached there sits below the real text (build #32 ghosting);
+/// a direct child of the cell's contentView, brought to front, is
+/// above every layer in the cell. Font/colour come from the
 /// subtitle's own style when resolvable, else 15pt secondary text;
 /// the backdrop is the nearest non-clear background up the ancestor
 /// chain, so the real number hides behind the same colour the
-/// header paints on. Repositioned/restyled in place when the prefs
-/// or the layout change. Logs class/frame/geometry only, never text.
-static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine) {
-    UIView *parent = view.superview;
+/// header paints on. `realLine` is the line the view actually shows
+/// (for the width check below). Repositioned/restyled in place when
+/// the prefs or the layout change. Logs class/frame/geometry only,
+/// never text.
+static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine, NSString *realLine) {
+    UIView *parent = FBPSubtitleOverlayHostForView(view);
     if (!parent || !fakeLine.length) return;
     UIFont *font = nil;
     UIColor *color = nil;
-    FBPSubtitleStyleForView(view, &font, &color);
+    FBPSubtitleStyleForView(view, realLine, &font, &color);
     if (!font) font = [UIFont systemFontOfSize:15];
     if (!color) color = [UIColor secondaryLabelColor];
+    // Width check (build #32): the view is sized for its real text,
+    // so a resolved font that makes the real line wider than its view
+    // is provably too big — the fake line then renders larger than
+    // the real one and ghosts beside it instead of covering it.
+    // Shrink it to fit, allowing a few points of trailing
+    // side-bearing/rounding slack. Only ever shrinks.
+    if (realLine.length && CGRectGetWidth(view.bounds) > 0) {
+        CGFloat realWidth = ceil([realLine sizeWithAttributes:@{ NSFontAttributeName : font }].width);
+        CGFloat fitWidth = CGRectGetWidth(view.bounds) - 4.0;
+        if (fitWidth > 0 && realWidth > fitWidth) {
+            CGFloat calibratedSize = font.pointSize * fitWidth / realWidth;
+            FBPDiag(@"fakeFollowers", @"overlay font calibrated %@ %.0f -> %.0f viewW=%.0f",
+                    NSStringFromClass([view class]), font.pointSize, calibratedSize,
+                    CGRectGetWidth(view.bounds));
+            font = [font fontWithSize:calibratedSize];
+        }
+    }
     CGFloat lineWidth = ceil([fakeLine sizeWithAttributes:@{ NSFontAttributeName : font }].width) + 2.0;
     UIColor *backdrop = nil;
     for (UIView *v = view; v; v = v.superview) {
@@ -2214,8 +2302,10 @@ static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine) {
         if (bg && ![bg isEqual:UIColor.clearColor]) { backdrop = bg; break; }
     }
     if (!backdrop) backdrop = [UIColor systemBackgroundColor];
-    CGRect frame = CGRectMake(CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
-                              lineWidth, CGRectGetHeight(view.frame));
+    CGRect viewFrameInHost = [view convertRect:view.bounds toView:parent];
+    if (CGRectGetWidth(viewFrameInHost) <= 0 || CGRectGetHeight(viewFrameInHost) <= 0) return;
+    CGRect frame = CGRectMake(CGRectGetMinX(viewFrameInHost), CGRectGetMinY(viewFrameInHost),
+                              lineWidth, CGRectGetHeight(viewFrameInHost));
     UILabel *overlay = objc_getAssociatedObject(view, &kFBPFakeFollowersOverlayKey);
     if (overlay && overlay.superview != parent) {
         [overlay removeFromSuperview];
@@ -2245,12 +2335,16 @@ static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine) {
         overlay.backgroundColor = backdrop;
         overlay.frame = frame;
         [parent bringSubviewToFront:overlay];
+        overlay.layer.zPosition = 1000;
         objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, overlay,
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-        FBPDiag(@"fakeFollowers", @"overlay refreshed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+        FBPDiag(@"fakeFollowers", @"overlay refreshed %@ frame=(%.0f,%.0f,%.0f,%.0f) viewFrame=(%.0f,%.0f,%.0f,%.0f) font=%.0f host=%@",
                 NSStringFromClass([view class]),
                 CGRectGetMinX(frame), CGRectGetMinY(frame),
-                CGRectGetWidth(frame), CGRectGetHeight(frame));
+                CGRectGetWidth(frame), CGRectGetHeight(frame),
+                CGRectGetMinX(viewFrameInHost), CGRectGetMinY(viewFrameInHost),
+                CGRectGetWidth(viewFrameInHost), CGRectGetHeight(viewFrameInHost),
+                font.pointSize, NSStringFromClass([parent class]));
         return;
     }
     overlay = [[UILabel alloc] initWithFrame:frame];
@@ -2265,6 +2359,7 @@ static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine) {
     overlay.userInteractionEnabled = NO;
     [parent addSubview:overlay];
     [parent bringSubviewToFront:overlay];
+    overlay.layer.zPosition = 1000;
     if (![parent isKindOfClass:UIScrollView.class] &&
         ![parent isKindOfClass:UICollectionViewCell.class] &&
         ![parent isKindOfClass:UITableViewCell.class]) {
@@ -2272,10 +2367,13 @@ static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine) {
     }
     objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, overlay,
                              OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    FBPDiag(@"fakeFollowers", @"overlay placed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+    FBPDiag(@"fakeFollowers", @"overlay placed %@ frame=(%.0f,%.0f,%.0f,%.0f) viewFrame=(%.0f,%.0f,%.0f,%.0f) font=%.0f host=%@",
             NSStringFromClass([view class]),
             CGRectGetMinX(frame), CGRectGetMinY(frame),
-            CGRectGetWidth(frame), CGRectGetHeight(frame));
+            CGRectGetWidth(frame), CGRectGetHeight(frame),
+            CGRectGetMinX(viewFrameInHost), CGRectGetMinY(viewFrameInHost),
+            CGRectGetWidth(viewFrameInHost), CGRectGetHeight(viewFrameInHost),
+            font.pointSize, NSStringFromClass([parent class]));
 }
 
 /// Same rewrite for a rich-text view (FBRichTextComponentView) or a
@@ -2368,14 +2466,14 @@ static void FBPApplyFakeFollowersToPlainText(UIView *view) {
                 return;
             }
             UIFont *measureFont = nil;
-            FBPSubtitleStyleForView(view, &measureFont, NULL);
+            FBPSubtitleStyleForView(view, displayText, &measureFont, NULL);
             if (!measureFont) measureFont = [UIFont systemFontOfSize:15];
             CGFloat realWidth = ceil([displayText sizeWithAttributes:@{ NSFontAttributeName : measureFont }].width);
             if (realWidth > CGRectGetWidth(view.bounds) * 1.6 + 8.0) {
                 FBPLogFakeFollowersSeenOnce(view, @"wide");
                 return;
             }
-            FBPPlaceFakeFollowersOverlay(view, replaced);
+            FBPPlaceFakeFollowersOverlay(view, replaced, displayText);
             return;
         }
         FBPRemoveFakeFollowersOverlayForView(view);
@@ -3241,6 +3339,18 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
 - (void)layoutSubviews {
     %orig;
     FBPRequestVerifiedBadgeScan();
+}
+
+- (void)prepareForReuse {
+    %orig;
+    // An overlay attached to this cell's contentView (the fake
+    // followers subtitle patch) must not linger when the cell is
+    // reused for other content.
+    for (UIView *host in @[ self.contentView, self ]) {
+        for (UIView *sub in [host.subviews copy]) {
+            if (sub.tag == kFBPFakeFollowersOverlayTag) [sub removeFromSuperview];
+        }
+    }
 }
 
 %end
