@@ -83,6 +83,12 @@ static NSString *const kActionLogExport  = @"logExport";
 static NSString *const kActionLogClear   = @"logClear";
 static NSString *const kActionPlusMode   = @"plusMode";
 static NSString *const kActionFakeVerifiedName = @"fakeVerifiedName";
+static NSString *const kActionFakeVerifiedLift = @"fakeVerifiedLift";
+static NSString *const kActionFakeVerifiedSize = @"fakeVerifiedSize";
+static NSString *const kActionFakeVerifiedColor = @"fakeVerifiedColor";
+static NSString *const kActionFakeVerifiedIcon = @"fakeVerifiedIcon";
+static NSString *const kActionFakeFollowerCount = @"fakeFollowerCount";
+static NSString *const kActionFakeFollowingCount = @"fakeFollowingCount";
 
 static NSString *const kCellIdentifier = @"fbp.settings.row";
 static NSString *const kTelegramURL    = @"https://t.me/ReFacebookPlus";
@@ -866,12 +872,131 @@ static NSDictionary *FBPVerifiedBadgeNameRow(void) {
     return row;
 }
 
+// The badge lift, in points: how far the profile main-name badge is
+// raised above its cap-height centre (see FBPVerifiedBadgeHooks.xm,
+// root cause 16). Shows the current value as its trailing value;
+// tapping it opens a prompt to type a new one. Frozen while the
+// badge toggle is off, so it cannot invite a change that does
+// nothing — same as the name row above.
+static NSDictionary *FBPVerifiedBadgeLiftRow(void) {
+    NSMutableDictionary *row =
+        [FBPActionRow(kActionFakeVerifiedLift,
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedlift.title", @"Nâng tích lên (điểm)"),
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedlift.desc", @"Số điểm nâng dấu tích ở tên trang cá nhân lên trên."),
+                      @"arrow.up", NO) mutableCopy];
+
+    double lift = [FBPPrefs.shared doubleForKey:FBPKeyFakeVerifiedLift];
+    row[kRowValue] = [NSString stringWithFormat:@"%ld", (long)(lift + (lift >= 0 ? 0.5 : -0.5))];
+
+    if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) row[kRowDisabled] = @YES;
+    return row;
+}
+
+// One fake-count row (followers or following). Shows the stored
+// number as its trailing value (or "Not set" when empty); tapping
+// it opens a prompt to type the number exactly as it should appear
+// — digits, dots and letters are kept verbatim, so "10.234" and
+// "10K" both work. Frozen while the fake-followers toggle is off.
+static NSDictionary *FBPVerifiedBadgeFollowerCountRow(void) {
+    NSMutableDictionary *row =
+        [FBPActionRow(kActionFakeFollowerCount,
+                      FBPVerifiedBadgeLocalizedString(@"row.fakefollowercount.title", @"Số người theo dõi"),
+                      FBPVerifiedBadgeLocalizedString(@"row.fakefollowercount.desc", @"Số người theo dõi muốn hiện trên trang cá nhân, ví dụ 10.234."),
+                      @"person.2.fill", NO) mutableCopy];
+
+    NSString *count = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount];
+    count = [count stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    row[kRowValue] = count.length ? count : FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedname.notset", @"Chưa đặt");
+
+    if (!FBPEnabled(FBPKeyFakeFollowers)) row[kRowDisabled] = @YES;
+    return row;
+}
+
+static NSDictionary *FBPVerifiedBadgeFollowingCountRow(void) {
+    NSMutableDictionary *row =
+        [FBPActionRow(kActionFakeFollowingCount,
+                      FBPVerifiedBadgeLocalizedString(@"row.fakefollowingcount.title", @"Số đang theo dõi"),
+                      FBPVerifiedBadgeLocalizedString(@"row.fakefollowingcount.desc", @"Số đang theo dõi muốn hiện trên trang cá nhân."),
+                      @"person.2.fill", NO) mutableCopy];
+
+    NSString *count = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount];
+    count = [count stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    row[kRowValue] = count.length ? count : FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedname.notset", @"Chưa đặt");
+
+    if (!FBPEnabled(FBPKeyFakeFollowers)) row[kRowDisabled] = @YES;
+    return row;
+}
+
+// The badge size offset, in points: added to the default badge size
+// (13pt post/comment, 15pt top bar, 19pt profile). Shows the current
+// offset with its sign ("+2", "0", "-2"); tapping it opens a prompt
+// to type a new one. Frozen while the badge toggle is off.
+static NSDictionary *FBPVerifiedBadgeSizeRow(void) {
+    NSMutableDictionary *row =
+        [FBPActionRow(kActionFakeVerifiedSize,
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedsize.title", @"Cỡ tích"),
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedsize.desc", @"Số điểm cộng thêm vào cỡ mặc định, ví dụ 2 để to hơn, -2 để nhỏ hơn."),
+                      @"textformat.size", NO) mutableCopy];
+
+    double offset = [FBPPrefs.shared doubleForKey:FBPKeyFakeVerifiedSizeOffset];
+    long points = (long)(offset + (offset >= 0 ? 0.5 : -0.5));
+    row[kRowValue] = points == 0 ? @"0" : [NSString stringWithFormat:@"%+ld", points];
+
+    if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) row[kRowDisabled] = @YES;
+    return row;
+}
+
+// The badge colour. Shows the current colour's name; tapping it
+// opens an action sheet with the four choices. Frozen while the
+// badge toggle is off.
+static NSDictionary *FBPVerifiedBadgeColorRow(void) {
+    NSMutableDictionary *row =
+        [FBPActionRow(kActionFakeVerifiedColor,
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedcolor.title", @"Màu tích"),
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedcolor.desc", @"Màu của dấu tích."),
+                      @"paintpalette", NO) mutableCopy];
+
+    NSString *color = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedColor];
+    NSString *key = @"row.fakeverifiedcolor.blue";
+    NSString *fallback = @"Xanh";
+    if ([color isEqualToString:@"gold"]) { key = @"row.fakeverifiedcolor.gold"; fallback = @"Vàng"; }
+    else if ([color isEqualToString:@"pink"]) { key = @"row.fakeverifiedcolor.pink"; fallback = @"Hồng"; }
+    else if ([color isEqualToString:@"rainbow"]) { key = @"row.fakeverifiedcolor.rainbow"; fallback = @"Cầu vồng"; }
+    row[kRowValue] = FBPVerifiedBadgeLocalizedString(key, fallback);
+
+    if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) row[kRowDisabled] = @YES;
+    return row;
+}
+
+// The badge icon: an emoji or an SF Symbol name. Shows the stored
+// value as its trailing value (or "Not set" when empty, which means
+// the default check). Tapping it opens a prompt to type a new one.
+// Frozen while the badge toggle is off.
+static NSDictionary *FBPVerifiedBadgeIconRow(void) {
+    NSMutableDictionary *row =
+        [FBPActionRow(kActionFakeVerifiedIcon,
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedicon.title", @"Icon tích"),
+                      FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedicon.desc", @"Nhập một emoji hoặc tên SF Symbol, ví dụ 👑 hoặc star.fill. Để trống dùng tích mặc định."),
+                      @"crown.fill", NO) mutableCopy];
+
+    NSString *icon = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedIcon];
+    icon = [icon stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    row[kRowValue] = icon.length ? icon : FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedname.notset", @"Chưa đặt");
+
+    if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) row[kRowDisabled] = @YES;
+    return row;
+}
+
 /// YES when turning this switch changes whether *other* rows are usable, so the
 /// table has to be redrawn rather than just the switch moved.
 static BOOL FBPRowGatesOtherRows(NSString *key) {
     return [key isEqualToString:FBPKeyMetaPlus] ||
            [key isEqualToString:FBPKeyAutoClearCache] ||
-           [key isEqualToString:FBPKeyFakeVerifiedBadge];
+           [key isEqualToString:FBPKeyFakeVerifiedBadge] ||
+           [key isEqualToString:FBPKeyFakeFollowers];
 }
 
 #pragma mark - Category definitions
@@ -952,6 +1077,15 @@ static NSArray<NSDictionary *> *FBPCategoryCatalog(void) {
             FBPSection(FBPVerifiedBadgeLocalizedString(@"footer.fakeverified", @"Chỉ hiện trên máy này, để cho đẹp. Đây không phải xác minh của Meta và người khác không thấy."), @[
                 FBPSwitchRow(FBPKeyFakeVerifiedBadge, FBPVerifiedBadgeLocalizedString(@"row.fakeverified.title", @"Huy hiệu xác minh giả"), FBPVerifiedBadgeLocalizedString(@"row.fakeverified.desc", @"Hiện dấu tích xanh bên cạnh tên hiển thị của bạn trên bài đăng và bình luận của bạn. Chỉ hiện trên máy này."), @"checkmark.seal.fill"),
                 FBPVerifiedBadgeNameRow(),
+                FBPVerifiedBadgeLiftRow(),
+                FBPVerifiedBadgeSizeRow(),
+                FBPVerifiedBadgeColorRow(),
+                FBPVerifiedBadgeIconRow(),
+            ]),
+            FBPSection(FBPVerifiedBadgeLocalizedString(@"footer.fakefollowers", @"Chỉ hiện trên máy này, để cho đẹp. Đây không phải số thật và người khác không thấy."), @[
+                FBPSwitchRow(FBPKeyFakeFollowers, FBPVerifiedBadgeLocalizedString(@"row.fakefollowers.title", @"Số người theo dõi giả"), FBPVerifiedBadgeLocalizedString(@"row.fakefollowers.desc", @"Hiện số người theo dõi và đang theo dõi tự đặt trên trang cá nhân. Chỉ hiện trên máy này."), @"person.2.fill"),
+                FBPVerifiedBadgeFollowerCountRow(),
+                FBPVerifiedBadgeFollowingCountRow(),
             ]),
             FBPSection(nil, @[
                 FBPActionRow(kActionAppIcon, FBPL(@"row.appicon.title"), FBPL(@"row.appicon.desc"), @"app.badge.fill", NO),
@@ -1120,6 +1254,18 @@ static NSArray<NSDictionary *> *FBPCategories(void) {
         [self presentPlusModePicker];
     } else if ([action isEqualToString:kActionFakeVerifiedName]) {
         [self presentFakeVerifiedNamePrompt];
+    } else if ([action isEqualToString:kActionFakeVerifiedLift]) {
+        [self presentFakeVerifiedLiftPrompt];
+    } else if ([action isEqualToString:kActionFakeVerifiedSize]) {
+        [self presentFakeVerifiedSizePrompt];
+    } else if ([action isEqualToString:kActionFakeVerifiedColor]) {
+        [self presentFakeVerifiedColorPicker];
+    } else if ([action isEqualToString:kActionFakeVerifiedIcon]) {
+        [self presentFakeVerifiedIconPrompt];
+    } else if ([action isEqualToString:kActionFakeFollowerCount]) {
+        [self presentFakeFollowerCountPrompt];
+    } else if ([action isEqualToString:kActionFakeFollowingCount]) {
+        [self presentFakeFollowingCountPrompt];
     } else if ([action isEqualToString:kActionCacheSchedule]) {
         [self presentCacheSchedulePicker];
     }
@@ -1189,6 +1335,261 @@ static NSArray<NSDictionary *> *FBPCategories(void) {
         name = [name stringByTrimmingCharactersInSet:
                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
         [FBPPrefs.shared setString:name forKey:FBPKeyFakeVerifiedName];
+        [FBPPrefs.shared commit];
+        [weakSelf reloadCurrentCategory];
+    }]];
+
+    alert.view.tintColor = UIColor.systemBlueColor;
+
+    // iPad: anchor the popover to the centre of the screen so it does not crash
+    // for want of a source view.
+    alert.popoverPresentationController.sourceView = self.view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 0, 0);
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// Prompt to type how many points the profile main-name badge is
+// raised (root cause 16). The field is prefilled with the current
+// lift; the saved value is parsed as an integer and clamped to
+// -2..10, so a stray tap cannot push the badge off the name.
+- (void)presentFakeVerifiedLiftPrompt {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedlift.title", @"Nâng tích lên (điểm)")
+                         message:FBPVerifiedBadgeLocalizedString(@"alert.fakeverifiedlift.message", @"Nhập số điểm muốn nâng tích lên, ví dụ 4. Áp dụng sau khi mở lại Facebook.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = FBPVerifiedBadgeLocalizedString(@"alert.fakeverifiedlift.placeholder", @"Số điểm, ví dụ 4");
+        double lift = [FBPPrefs.shared doubleForKey:FBPKeyFakeVerifiedLift];
+        textField.text = [NSString stringWithFormat:@"%ld", (long)(lift + (lift >= 0 ? 0.5 : -0.5))];
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.cancel")
+                                              style:UIAlertActionStyleCancel handler:nil]];
+
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.save")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *raw = alert.textFields.firstObject.text ?: @"";
+        raw = [raw stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSInteger lift = raw.integerValue;
+        if (lift < -2) lift = -2;
+        if (lift > 10) lift = 10;
+        [FBPPrefs.shared setDouble:(double)lift forKey:FBPKeyFakeVerifiedLift];
+        [FBPPrefs.shared commit];
+        [weakSelf reloadCurrentCategory];
+    }]];
+
+    alert.view.tintColor = UIColor.systemBlueColor;
+
+    // iPad: anchor the popover to the centre of the screen so it does not crash
+    // for want of a source view.
+    alert.popoverPresentationController.sourceView = self.view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 0, 0);
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// Prompt to type how many points are added to the default badge
+// size. The field is prefilled with the current offset; the saved
+// value is parsed as an integer and clamped to -4..+6.
+- (void)presentFakeVerifiedSizePrompt {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedsize.title", @"Cỡ tích")
+                         message:FBPVerifiedBadgeLocalizedString(@"alert.fakeverifiedsize.message", @"Nhập số điểm cộng thêm vào cỡ mặc định, ví dụ 2 để to hơn, -2 để nhỏ hơn. Áp dụng sau khi mở lại Facebook.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = FBPVerifiedBadgeLocalizedString(@"alert.fakeverifiedsize.placeholder", @"Số điểm, ví dụ 2");
+        double offset = [FBPPrefs.shared doubleForKey:FBPKeyFakeVerifiedSizeOffset];
+        textField.text = [NSString stringWithFormat:@"%ld", (long)(offset + (offset >= 0 ? 0.5 : -0.5))];
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.cancel")
+                                              style:UIAlertActionStyleCancel handler:nil]];
+
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.save")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *raw = alert.textFields.firstObject.text ?: @"";
+        raw = [raw stringByTrimmingCharactersInSet:
+                      [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        NSInteger offset = raw.integerValue;
+        if (offset < -4) offset = -4;
+        if (offset > 6) offset = 6;
+        [FBPPrefs.shared setDouble:(double)offset forKey:FBPKeyFakeVerifiedSizeOffset];
+        [FBPPrefs.shared commit];
+        [weakSelf reloadCurrentCategory];
+    }]];
+
+    alert.view.tintColor = UIColor.systemBlueColor;
+
+    // iPad: anchor the popover to the centre of the screen so it does not crash
+    // for want of a source view.
+    alert.popoverPresentationController.sourceView = self.view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 0, 0);
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// Action sheet to pick the badge colour: blue (the current Facebook
+// blue), gold, pink, or rainbow. The choice is stored as a plain
+// word the hooks read ("blue" / "gold" / "pink" / "rainbow").
+- (void)presentFakeVerifiedColorPicker {
+    UIAlertController *sheet = [UIAlertController
+        alertControllerWithTitle:FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedcolor.title", @"Màu tích")
+                         message:FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedcolor.desc", @"Màu của dấu tích.")
+                  preferredStyle:UIAlertControllerStyleActionSheet];
+    FBPCenterAlertText(sheet);
+
+    void (^choose)(NSString *) = ^(NSString *value) {
+        [FBPPrefs.shared setString:value forKey:FBPKeyFakeVerifiedColor];
+        [FBPPrefs.shared commit];
+        [self reloadCurrentCategory];
+    };
+    NSArray<NSArray<NSString *> *> *choices = @[
+        @[ @"blue",    FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedcolor.blue", @"Xanh") ],
+        @[ @"gold",    FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedcolor.gold", @"Vàng") ],
+        @[ @"pink",    FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedcolor.pink", @"Hồng") ],
+        @[ @"rainbow", FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedcolor.rainbow", @"Cầu vồng") ],
+    ];
+    for (NSArray<NSString *> *choice in choices) {
+        NSString *value = choice.firstObject;
+        [sheet addAction:[UIAlertAction actionWithTitle:choice.lastObject
+                                                  style:UIAlertActionStyleDefault
+                                                handler:^(UIAlertAction *a) { choose(value); }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:FBPL(@"common.cancel")
+                                              style:UIAlertActionStyleCancel handler:nil]];
+    sheet.view.tintColor = UIColor.systemBlueColor;
+
+    // iPad: anchor the popover to the centre of the screen so it does not crash
+    // for want of a source view.
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 0, 0);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+// Prompt to type the badge icon: a single emoji (drawn as the badge
+// at badge size) or an SF Symbol name (drawn as the symbol image).
+// The saved value is trimmed; an empty save clears it, which means
+// the default check again. An unknown symbol name also falls back
+// to the default check in the hooks.
+- (void)presentFakeVerifiedIconPrompt {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:FBPVerifiedBadgeLocalizedString(@"row.fakeverifiedicon.title", @"Icon tích")
+                         message:FBPVerifiedBadgeLocalizedString(@"alert.fakeverifiedicon.message", @"Nhập một emoji hoặc tên SF Symbol, ví dụ 👑 hoặc star.fill. Để trống dùng tích mặc định.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = FBPVerifiedBadgeLocalizedString(@"alert.fakeverifiedicon.placeholder", @"👑 hoặc star.fill");
+        textField.text = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedIcon];
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.keyboardType = UIKeyboardTypeDefault;
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.cancel")
+                                              style:UIAlertActionStyleCancel handler:nil]];
+
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.save")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *icon = alert.textFields.firstObject.text ?: @"";
+        icon = [icon stringByTrimmingCharactersInSet:
+                       [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [FBPPrefs.shared setString:icon forKey:FBPKeyFakeVerifiedIcon];
+        [FBPPrefs.shared commit];
+        [weakSelf reloadCurrentCategory];
+    }]];
+
+    alert.view.tintColor = UIColor.systemBlueColor;
+
+    // iPad: anchor the popover to the centre of the screen so it does not crash
+    // for want of a source view.
+    alert.popoverPresentationController.sourceView = self.view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 0, 0);
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// Prompt to type the followers count shown on the profile. The
+// saved text is kept verbatim — no reformatting — so "10.234",
+// "10,234" and "10K" all display exactly as typed. An empty save
+// clears the count, leaving the real number in place.
+- (void)presentFakeFollowerCountPrompt {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:FBPVerifiedBadgeLocalizedString(@"row.fakefollowercount.title", @"Số người theo dõi")
+                         message:FBPVerifiedBadgeLocalizedString(@"alert.fakefollowercount.message", @"Nhập số người theo dõi muốn hiện trên trang cá nhân, ví dụ 10.234.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = FBPVerifiedBadgeLocalizedString(@"alert.fakefollowercount.placeholder", @"Số người theo dõi");
+        textField.text = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount];
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.keyboardType = UIKeyboardTypeDefault;
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.cancel")
+                                              style:UIAlertActionStyleCancel handler:nil]];
+
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.save")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *count = alert.textFields.firstObject.text ?: @"";
+        count = [count stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [FBPPrefs.shared setString:count forKey:FBPKeyFakeFollowerCount];
+        [FBPPrefs.shared commit];
+        [weakSelf reloadCurrentCategory];
+    }]];
+
+    alert.view.tintColor = UIColor.systemBlueColor;
+
+    // iPad: anchor the popover to the centre of the screen so it does not crash
+    // for want of a source view.
+    alert.popoverPresentationController.sourceView = self.view;
+    alert.popoverPresentationController.sourceRect =
+        CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 0, 0);
+    [self presentViewController:alert animated:YES completion:nil];
+}
+
+// Prompt to type the following count shown on the profile. Same
+// verbatim rule as the followers count above.
+- (void)presentFakeFollowingCountPrompt {
+    UIAlertController *alert = [UIAlertController
+        alertControllerWithTitle:FBPVerifiedBadgeLocalizedString(@"row.fakefollowingcount.title", @"Số đang theo dõi")
+                         message:FBPVerifiedBadgeLocalizedString(@"alert.fakefollowingcount.message", @"Nhập số đang theo dõi muốn hiện trên trang cá nhân.")
+                  preferredStyle:UIAlertControllerStyleAlert];
+
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.placeholder = FBPVerifiedBadgeLocalizedString(@"alert.fakefollowingcount.placeholder", @"Số đang theo dõi");
+        textField.text = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount];
+        textField.clearButtonMode = UITextFieldViewModeWhileEditing;
+        textField.keyboardType = UIKeyboardTypeDefault;
+    }];
+
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.cancel")
+                                              style:UIAlertActionStyleCancel handler:nil]];
+
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:FBPL(@"common.save")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *action) {
+        NSString *count = alert.textFields.firstObject.text ?: @"";
+        count = [count stringByTrimmingCharactersInSet:
+                        [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [FBPPrefs.shared setString:count forKey:FBPKeyFakeFollowingCount];
         [FBPPrefs.shared commit];
         [weakSelf reloadCurrentCategory];
     }]];

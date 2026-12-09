@@ -90,6 +90,13 @@ extern NSString *const FBPKeyGlassTabBar;       // Liquid glass behind the float
 extern NSString *const FBPKeyDisableHDR;        // Force SDR rendering (clamp HDR photos and video)
 extern NSString *const FBPKeyFakeVerifiedBadge; // Local-only cosmetic verified badge next to the user's own display name (posts & comments)
 extern NSString *const FBPKeyFakeVerifiedName;  // Display name the fake badge matches, exactly as shown in the app ("" = unset)
+extern NSString *const FBPKeyFakeVerifiedLift;  // Points to lift the profile main-name badge upward (default 2, -2..10)
+extern NSString *const FBPKeyFakeVerifiedSizeOffset; // Points added to the default badge size (default 0, -4..+6)
+extern NSString *const FBPKeyFakeVerifiedColor;  // Badge colour: "blue" (default), "gold", "pink" or "rainbow"
+extern NSString *const FBPKeyFakeVerifiedIcon;   // Badge icon: an emoji or an SF Symbol name (default "checkmark.seal.fill")
+extern NSString *const FBPKeyFakeFollowers;     // Show custom follower/following counts on the profile (local only)
+extern NSString *const FBPKeyFakeFollowerCount; // Custom followers number text, shown verbatim ("" = unset)
+extern NSString *const FBPKeyFakeFollowingCount;// Custom following number text, shown verbatim ("" = unset)
 extern NSString *const FBPKeyFont;              // Chosen UI font family ("" / unset = original)
 extern NSString *const FBPKeyFontScale;         // Custom-font size multiplier ("" / unset = 1.0)
 

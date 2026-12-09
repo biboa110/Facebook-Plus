@@ -461,6 +461,136 @@ static UIColor *FBPVerifiedBadgeBlue(void) {
                            alpha:1.0];
 }
 
+/// The badge colour word from Settings ("blue", "gold", "pink" or
+/// "rainbow"); anything else (including an empty value) means blue.
+static NSString *FBPVerifiedBadgeColorName(void) {
+    NSString *color = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedColor];
+    color = [color stringByTrimmingCharactersInSet:
+                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if ([color isEqualToString:@"gold"] || [color isEqualToString:@"pink"] ||
+        [color isEqualToString:@"rainbow"]) return color;
+    return @"blue";
+}
+
+/// The tint for a symbol badge: Facebook blue by default, gold
+/// #F5B301, pink #FF5C8A. Rainbow is not a tint — its colours are
+/// baked into the image itself (see FBPVerifiedBadgeImage).
+static UIColor *FBPVerifiedBadgeTintColor(void) {
+    NSString *color = FBPVerifiedBadgeColorName();
+    if ([color isEqualToString:@"gold"]) {
+        return [UIColor colorWithRed:245.0 / 255.0 green:179.0 / 255.0 blue:1.0 / 255.0 alpha:1.0];
+    }
+    if ([color isEqualToString:@"pink"]) {
+        return [UIColor colorWithRed:255.0 / 255.0 green:92.0 / 255.0 blue:138.0 / 255.0 alpha:1.0];
+    }
+    return FBPVerifiedBadgeBlue();
+}
+
+/// The SF Symbol name to draw, trimmed; the default check when the
+/// field is empty. An emoji in the field is not a symbol name — see
+/// FBPVerifiedBadgeEmoji — and an unknown name still reaches
+/// systemImageNamed:, which returns nil and the caller falls back
+/// to the default check.
+static NSString *FBPVerifiedBadgeIconName(void) {
+    NSString *icon = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedIcon];
+    icon = [icon stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return icon.length ? icon : @"checkmark.seal.fill";
+}
+
+/// The icon field when it holds a single emoji, else nil. A single
+/// composed character sequence counts as an emoji when its first
+/// scalar is not one of the ASCII letters, digits, "." and "-"
+/// that SF Symbol names are made of — so "star.fill" and
+/// "crown.fill" stay symbol names, while a crown, a star or a flag
+/// is an emoji. A multi-cluster string (an emoji plus anything
+/// else) is not a single emoji and falls through to the
+/// symbol-name path.
+static NSString *FBPVerifiedBadgeEmoji(void) {
+    NSString *icon = [FBPPrefs.shared stringForKey:FBPKeyFakeVerifiedIcon];
+    icon = [icon stringByTrimmingCharactersInSet:
+                   [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!icon.length) return nil;
+    __block NSUInteger clusters = 0;
+    __block BOOL isEmoji = NO;
+    [icon enumerateSubstringsInRange:NSMakeRange(0, icon.length)
+                             options:NSStringEnumerationByComposedCharacterSequences
+                          usingBlock:^(NSString *substring, NSRange substringRange,
+                                       NSRange enclosingRange, BOOL *stop) {
+        clusters++;
+        if (clusters > 1) { *stop = YES; return; }
+        unichar first = [substring characterAtIndex:0];
+        if (!((first >= 'A' && first <= 'Z') || (first >= 'a' && first <= 'z') ||
+              (first >= '0' && first <= '9') || first == '.' || first == '-')) {
+            isEmoji = YES;
+        }
+    }];
+    if (clusters != 1 || !isEmoji) return nil;
+    return icon;
+}
+
+/// The symbol image with a horizontal rainbow gradient baked in:
+/// the symbol is first rendered as a black glyph (its alpha is the
+/// shape), a rainbow gradient fills a second bitmap, and the glyph's
+/// alpha cuts the gradient out (DestinationIn), so the check keeps
+/// the symbol's shape in rainbow colours. SF Symbol images have no
+/// CGImage of their own, so the glyph must go through drawInRect:
+/// rather than a layer mask. The bitmap is cached per icon and size
+/// so a scan pass does not re-render it.
+static UIImage *FBPVerifiedBadgeRainbowImage(UIImage *symbol, CGFloat size) {
+    static UIImage *cachedImage = nil;
+    static CGFloat cachedSize = 0;
+    static NSString *cachedIcon = nil;
+    NSString *icon = FBPVerifiedBadgeIconName();
+    if (cachedImage && cachedSize == size && [cachedIcon isEqualToString:icon]) return cachedImage;
+    CGSize imageSize = CGSizeMake(size, size);
+    UIGraphicsBeginImageContextWithOptions(imageSize, NO, 0);
+    [symbol drawInRect:CGRectMake(0, 0, size, size)];
+    UIImage *glyph = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    if (!glyph) return symbol;
+    UIGraphicsBeginImageContextWithOptions(imageSize, NO, 0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) { UIGraphicsEndImageContext(); return symbol; }
+    CGColorSpaceRef rgb = CGColorSpaceCreateDeviceRGB();
+    NSArray *colors = @[
+        (id)[UIColor colorWithRed:1.0 green:0.23 blue:0.19 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:1.0 green:0.58 blue:0.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:1.0 green:0.85 blue:0.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.2 green:0.78 blue:0.35 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.0 green:0.48 blue:1.0 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.58 green:0.25 blue:1.0 alpha:1.0].CGColor,
+    ];
+    CGGradientRef gradient = CGGradientCreateWithColors(rgb, (CFArrayRef)colors, NULL);
+    CGContextDrawLinearGradient(ctx, gradient, CGPointMake(0, size / 2.0), CGPointMake(size, size / 2.0), 0);
+    CGGradientRelease(gradient);
+    CGColorSpaceRelease(rgb);
+    CGContextSetBlendMode(ctx, kCGBlendModeDestinationIn);
+    [glyph drawInRect:CGRectMake(0, 0, size, size)];
+    UIImage *rainbow = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    if (!rainbow) return symbol;
+    cachedImage = rainbow;
+    cachedSize = size;
+    cachedIcon = [icon copy];
+    return rainbow;
+}
+
+/// The badge image for the current Settings: the chosen SF Symbol,
+/// or the default check when the name is unknown. "rainbow" bakes
+/// the gradient into the image (so no tint is applied to it); every
+/// other colour is a tint applied by the caller.
+static UIImage *FBPVerifiedBadgeImage(CGFloat size) {
+    NSString *icon = FBPVerifiedBadgeIconName();
+    UIImage *symbol = [UIImage systemImageNamed:icon];
+    if (!symbol) symbol = [UIImage systemImageNamed:@"checkmark.seal.fill"];
+    if (!symbol) return nil;
+    if ([FBPVerifiedBadgeColorName() isEqualToString:@"rainbow"]) {
+        return FBPVerifiedBadgeRainbowImage(symbol, size);
+    }
+    return symbol;
+}
+
 // Badge side for a name rendered in `fontSize`: Meta's real badge
 // is about 3/4 of the letter height, so the check should sit at
 // the name's own scale, not tower over it — the old rule (~1.2x
@@ -477,6 +607,18 @@ static CGFloat FBPVerifiedBadgeSizeForFontSize(CGFloat fontSize) {
     CGFloat size = fontSize - 2.0;
     if (size < 13.0) size = 13.0;
     if (size > 19.0) size = 19.0;
+    // User-tunable extra size (Settings > Appearance > "Cỡ tích"):
+    // added AFTER the clamp, so +2 always means 2pt bigger than the
+    // default 13/15/19pt and -2 always 2pt smaller. Clamped to
+    // -4..+6 in Settings; the result is floored at 8pt so a -4 on a
+    // 13pt post badge cannot shrink it to nothing. Every attach path
+    // (label, inline, superview) sizes through this one function, so
+    // the spacer advance follows the new size automatically.
+    CGFloat offset = [FBPPrefs.shared doubleForKey:FBPKeyFakeVerifiedSizeOffset];
+    if (offset < -4.0) offset = -4.0;
+    if (offset > 6.0) offset = 6.0;
+    size += offset;
+    if (size < 8.0) size = 8.0;
     return size;
 }
 
@@ -534,27 +676,59 @@ static void FBPRemoveVerifiedBadgeFromView(UIView *view) {
     }
 }
 
-/// Creates the blue check on `host` at `point` (host coordinates,
-/// the badge's TOP-LEFT corner), sized `size` on a side, or
-/// repositions the existing one and brings it to the front. Returns
-/// YES only when a badge was newly created, so callers fire their
-/// trace exactly once per badge.
+/// Creates the badge on `host` at `point` (host coordinates, the
+/// badge's TOP-LEFT corner), sized `size` on a side, or repositions
+/// the existing one and brings it to the front. Returns YES only
+/// when a badge was newly created, so callers fire their trace
+/// exactly once per badge. The badge is a label showing the emoji
+/// when the icon setting holds a single emoji (at badge size, in
+/// the emoji's own colours), otherwise an image view with the
+/// chosen SF Symbol tinted by the chosen colour — or a rainbow
+/// gradient image when that colour is picked. A badge left over
+/// from the other mode is removed and recreated, so switching
+/// between emoji and symbol never stacks two badges.
 static BOOL FBPAttachBadgeAtPoint(UIView *host, CGPoint point, CGFloat size) {
-    UIImage *image = [UIImage systemImageNamed:@"checkmark.seal.fill"];
-    if (!image) return NO;
-
     // The existing badge, if any, is a DIRECT child of this host. A
     // recursive viewWithTag: would find (and move) a badge belonging
     // to a label nested inside the host — a different occurrence.
-    UIImageView *badge = nil;
+    UIView *existing = nil;
     for (UIView *sub in host.subviews) {
-        if (sub.tag == kFBPVerifiedBadgeTag && [sub isKindOfClass:UIImageView.class]) {
-            badge = (UIImageView *)sub;
-            break;
-        }
+        if (sub.tag == kFBPVerifiedBadgeTag) { existing = sub; break; }
     }
+
+    NSString *emoji = FBPVerifiedBadgeEmoji();
+    if (emoji) {
+        UILabel *label = nil;
+        if ([existing isKindOfClass:UILabel.class]) label = (UILabel *)existing;
+        else if (existing) { [existing removeFromSuperview]; existing = nil; }
+        if (label) {
+            label.frame = CGRectMake(point.x, point.y, size, size);
+            if (![label.text isEqualToString:emoji]) label.text = emoji;
+            label.font = [UIFont systemFontOfSize:size];
+            [host bringSubviewToFront:label];
+            return NO;
+        }
+        label = [[UILabel alloc] initWithFrame:CGRectMake(point.x, point.y, size, size)];
+        label.tag = kFBPVerifiedBadgeTag;
+        label.text = emoji;
+        label.font = [UIFont systemFontOfSize:size];
+        label.textAlignment = NSTextAlignmentCenter;
+        label.userInteractionEnabled = NO;
+        label.accessibilityLabel = @"Fake verified badge (local only)";
+        [host addSubview:label];
+        [host bringSubviewToFront:label];
+        return YES;
+    }
+
+    UIImage *image = FBPVerifiedBadgeImage(size);
+    if (!image) return NO;
+    UIImageView *badge = nil;
+    if ([existing isKindOfClass:UIImageView.class]) badge = (UIImageView *)existing;
+    else if (existing) { [existing removeFromSuperview]; existing = nil; }
     if (badge) {
         badge.frame = CGRectMake(point.x, point.y, size, size);
+        badge.image = image;
+        badge.tintColor = FBPVerifiedBadgeTintColor();
         [host bringSubviewToFront:badge];
         return NO;
     }
@@ -563,7 +737,7 @@ static BOOL FBPAttachBadgeAtPoint(UIView *host, CGPoint point, CGFloat size) {
     badge.tag = kFBPVerifiedBadgeTag;
     badge.frame = CGRectMake(point.x, point.y, size, size);
     badge.contentMode = UIViewContentModeScaleAspectFit;
-    badge.tintColor = FBPVerifiedBadgeBlue();
+    badge.tintColor = FBPVerifiedBadgeTintColor();
     badge.userInteractionEnabled = NO;
     badge.accessibilityLabel = @"Fake verified badge (local only)";
     [host addSubview:badge];
@@ -918,7 +1092,202 @@ static void FBPAttachLabelBadge(UILabel *label, CGPoint point, CGFloat nameWidth
     }
 }
 
+#pragma mark - Fake follower / following counts (local only)
+
+/// The number run immediately before the first occurrence of
+/// `marker` in `string`, or NSNotFound when there is no number
+/// there. Walks backwards from the marker over spaces, then over
+/// digits, "." and ",". A space between two digit runs counts as a
+/// thousands separator, so "10 234" replaces as one number instead
+/// of leaving a stray "10 " behind.
+static NSRange FBPNumberRangeBeforeMarker(NSString *string, NSString *marker) {
+    NSRange markerRange = [string rangeOfString:marker options:NSCaseInsensitiveSearch];
+    if (markerRange.location == NSNotFound) return NSMakeRange(NSNotFound, 0);
+    NSUInteger end = markerRange.location;
+    NSCharacterSet *spaces = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+    while (end > 0 && [spaces characterIsMember:[string characterAtIndex:end - 1]]) end--;
+    NSCharacterSet *numberChars = [NSCharacterSet characterSetWithCharactersInString:@"0123456789.,"];
+    NSUInteger start = end;
+    while (start > 0) {
+        unichar c = [string characterAtIndex:start - 1];
+        if ([numberChars characterIsMember:c]) { start--; continue; }
+        if ([spaces characterIsMember:c] && start > 1 &&
+            [numberChars characterIsMember:[string characterAtIndex:start - 2]]) { start--; continue; }
+        break;
+    }
+    if (start == end) return NSMakeRange(NSNotFound, 0);
+    return NSMakeRange(start, end - start);
+}
+
+/// The edits that turn a followers line into the user's custom
+/// counts. Each edit is @[ NSValue(range in `text`), replacement ].
+/// Edits are ordered rightmost-first, so applying them in order to a
+/// mutable copy of `text` yields the rewritten string. Returns nil
+/// when the text is not a followers line or nothing would change:
+/// the toggle must be on, the trimmed text short (< 80 chars) and
+/// starting with a digit, and it must contain "người theo dõi" /
+/// "followers" or "đang theo dõi" / "Following". Post/comment body
+/// text never matches that, so it is never rewritten. A stored
+/// count that is empty leaves that number alone.
+static NSArray<NSArray *> * _Nullable FBPFakeFollowersEdits(NSString *text) {
+    if (!FBPEnabled(FBPKeyFakeFollowers)) return nil;
+    if (!text.length) return nil;
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:
+                                [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length || trimmed.length >= 80) return nil;
+    if (![[NSCharacterSet decimalDigitCharacterSet]
+            characterIsMember:[trimmed characterAtIndex:0]]) return nil;
+    NSString *followerCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount];
+    followerCount = [followerCount stringByTrimmingCharactersInSet:
+                                    [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *followingCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount];
+    followingCount = [followingCount stringByTrimmingCharactersInSet:
+                                     [NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!followerCount.length && !followingCount.length) return nil;
+    // Offset of the trimmed string inside the original, so ranges
+    // computed on the trimmed string apply to the original too.
+    NSRange firstVisible = [text rangeOfCharacterFromSet:
+        [NSCharacterSet whitespaceAndNewlineCharacterSet].invertedSet];
+    if (firstVisible.location == NSNotFound) return nil;
+    NSUInteger offset = firstVisible.location;
+    NSMutableArray<NSArray *> *edits = [NSMutableArray array];
+    NSRange followingRange = FBPNumberRangeBeforeMarker(trimmed, @"đang theo dõi");
+    if (followingRange.location == NSNotFound) {
+        followingRange = FBPNumberRangeBeforeMarker(trimmed, @"Following");
+    }
+    if (followingRange.location != NSNotFound && followingCount.length) {
+        [edits addObject:@[ [NSValue valueWithRange:NSMakeRange(followingRange.location + offset, followingRange.length)],
+                            followingCount ]];
+    }
+    NSRange followersRange = FBPNumberRangeBeforeMarker(trimmed, @"người theo dõi");
+    if (followersRange.location == NSNotFound) {
+        followersRange = FBPNumberRangeBeforeMarker(trimmed, @"followers");
+    }
+    if (followersRange.location != NSNotFound && followerCount.length) {
+        [edits addObject:@[ [NSValue valueWithRange:NSMakeRange(followersRange.location + offset, followersRange.length)],
+                            followerCount ]];
+    }
+    if (!edits.count) return nil;
+    // Rightmost first, so applying one edit cannot shift the next
+    // edit's range. (The following number sits after the followers
+    // number in the line, so it is already rightmost in practice;
+    // the sort is what guarantees it.)
+    [edits sortUsingComparator:^NSComparisonResult(NSArray *a, NSArray *b) {
+        NSRange ra = [a[0] rangeValue], rb = [b[0] rangeValue];
+        if (ra.location > rb.location) return NSOrderedAscending;
+        if (ra.location < rb.location) return NSOrderedDescending;
+        return NSOrderedSame;
+    }];
+    return edits;
+}
+
+/// Applies `edits` (rightmost-first, from FBPFakeFollowersEdits)
+/// to a copy of `text`. Returns the rewritten string, or nil when
+/// the edits change nothing.
+static NSString * _Nullable FBPStringByApplyingFakeFollowersEdits(NSString *text, NSArray<NSArray *> *edits) {
+    NSMutableString *replaced = [text mutableCopy];
+    for (NSArray *edit in edits) {
+        [replaced replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
+    }
+    if ([replaced isEqualToString:text]) return nil;
+    return [replaced copy];
+}
+
+/// Rewrites a UILabel's followers line with the custom counts, if
+/// it is one. Runs on every label the fast path and the scan visit,
+/// so it must be cheap for the 99% of labels that are not the
+/// subtitle: the toggle, the length and the first-character checks
+/// reject those before any string is allocated. Writes back only
+/// when the text actually changed, so setting the text cannot
+/// re-enter this helper in a loop (the rewritten text rewrites to
+/// itself); the static guard below is what keeps a layout-triggered
+/// storm from stacking writes anyway. Attributed labels keep their
+/// attributes: the same edits are applied to a mutable copy of the
+/// attributed string instead of rebuilding it from scratch. The
+/// real numbers come back as soon as Facebook rebuilds the header
+/// — the rewrite only lives in the on-screen string — so turning
+/// the toggle off and reopening the profile restores them.
+static void FBPApplyFakeFollowersToLabel(UILabel *label) {
+    static BOOL applying = NO;
+    if (applying) return;
+    if (FBPViewIsInOwnSettings(label) || FBPViewIsInAlert(label)) return;
+    NSString *text = FBPVerifiedBadgeLabelText(label);
+    if (!text.length) return;
+    NSArray<NSArray *> *edits = FBPFakeFollowersEdits(text);
+    if (!edits) return;
+    NSString *replaced = FBPStringByApplyingFakeFollowersEdits(text, edits);
+    if (!replaced) return;
+    // Same -Werror note as FBPVerifiedBadgeLabelText: the label's
+    // attributed string must be read and written through id, never
+    // as a direct `label.attributedText` access on the typed receiver.
+    NSAttributedString *labelAttr = nil;
+    if ([label respondsToSelector:@selector(attributedText)]) {
+        id v = [(id)label attributedText];
+        if ([v isKindOfClass:NSAttributedString.class]) labelAttr = v;
+    }
+    applying = YES;
+    if (labelAttr.length && [labelAttr.string isEqualToString:text]) {
+        NSMutableAttributedString *workingAttr = [labelAttr mutableCopy];
+        for (NSArray *edit in edits) {
+            [workingAttr replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
+        }
+        [(id)label setAttributedText:workingAttr];
+    } else {
+        label.text = replaced;
+    }
+    applying = NO;
+    FBPDiag(@"fakeFollowers", @"replaced label %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+            NSStringFromClass([label class]),
+            CGRectGetMinX(label.frame), CGRectGetMinY(label.frame),
+            CGRectGetWidth(label.frame), CGRectGetHeight(label.frame));
+}
+
+/// Same rewrite for a rich-text view (FBRichTextComponentView) or a
+/// text layer (FBRichTextLayer): read the attributed string through
+/// id, apply the same edits, write it back through the matching
+/// setter. The shared guard keeps a write from re-entering its own
+/// setter hook.
+static void FBPApplyFakeFollowersToRichText(id holder) {
+    static BOOL applying = NO;
+    if (applying) return;
+    if (!holder) return;
+    NSAttributedString *attr = nil;
+    BOOL useAttributedText = NO;
+    if ([holder respondsToSelector:@selector(attributedText)]) {
+        id v = [(id)holder attributedText];
+        if ([v isKindOfClass:NSAttributedString.class]) { attr = v; useAttributedText = YES; }
+    }
+    if (!attr && [holder respondsToSelector:@selector(attributedString)]) {
+        id v = [(id)holder attributedString];
+        if ([v isKindOfClass:NSAttributedString.class]) attr = v;
+    }
+    if (!attr.length) return;
+    NSString *text = attr.string;
+    NSArray<NSArray *> *edits = FBPFakeFollowersEdits(text);
+    if (!edits) return;
+    NSString *replaced = FBPStringByApplyingFakeFollowersEdits(text, edits);
+    if (!replaced) return;
+    NSMutableAttributedString *workingAttr = [attr mutableCopy];
+    for (NSArray *edit in edits) {
+        [workingAttr replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
+    }
+    applying = YES;
+    if (useAttributedText && [holder respondsToSelector:@selector(setAttributedText:)]) {
+        [(id)holder setAttributedText:workingAttr];
+    } else if ([holder respondsToSelector:@selector(setAttributedString:)]) {
+        [(id)holder setAttributedString:workingAttr];
+    }
+    applying = NO;
+    // A layer has no frame log in view terms, so only the class is recorded.
+    FBPDiag(@"fakeFollowers", @"replaced rich text %@", NSStringFromClass([holder class]));
+}
+
 static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
+    // Fake followers first, independent of the badge toggle: the
+    // subtitle rewrite is its own feature, so a label that is not
+    // the subtitle costs one cheap pattern check here and nothing
+    // more, and the badge checks below still run as before.
+    FBPApplyFakeFollowersToLabel(label);
     // Cheap checks first: the toggle, then the contains-match. Most labels
     // in the app fail one of these and cost nothing more.
     if (!FBPEnabled(FBPKeyFakeVerifiedBadge)) {
@@ -1794,9 +2163,17 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
     CGFloat badgeY = origin.y + capMidY - size / 2.0;
     // Root cause 16: the profile main-name badge reads ~2pt too low
     // against its name while the top-bar badge sits level. Lift the
-    // centred-container (profile) path by 2pt only; post/comment and
-    // top-bar badges keep their cap-height centre.
-    if (isCentredContainerLayout) badgeY -= 2.0;
+    // centred-container (profile) path only; post/comment and top-bar
+    // badges keep their cap-height centre. The lift is a Settings
+    // value now (Appearance > "Nâng tích lên (điểm)"), default 2pt
+    // and clamped to -2..10pt, so the user can nudge it without a
+    // rebuild; the behaviour is unchanged until they do.
+    if (isCentredContainerLayout) {
+        CGFloat lift = [FBPPrefs.shared doubleForKey:FBPKeyFakeVerifiedLift];
+        if (lift < -2.0) lift = -2.0;
+        if (lift > 10.0) lift = 10.0;
+        badgeY -= lift;
+    }
     if (badgeY < -6.0) badgeY = -6.0;
     // Inline first for mixed strings (a name followed by more text):
     // the badge goes INTO the string, so the following text reflows
@@ -2003,6 +2380,13 @@ static void FBPScanWindowForVerifiedBadge(void) {
         // through, because the root IS the tree.
         if (view != window && !view.window) continue;
 
+        // The profile subtitle line ("1 người theo dõi · ...") is
+        // rewritten here too, so a toggle turned on after the text
+        // landed still takes effect on the next scan pass. This sits
+        // outside the badge-toggle chain below on purpose: the
+        // followers toggle is independent of the badge toggle.
+        FBPApplyFakeFollowersToRichText(view);
+
         if (!target) {
             // Cleanup-only pass: no matching, just sweep stale badges below.
             // (Still descend into subviews.) Inline badges are stripped
@@ -2163,6 +2547,17 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
     FBPApplyVerifiedBadgeToLabel(self);
 }
 
+// Root cause 17, continued: the text can be set before the label
+// joins a window (a header built off-screen), so the setter hooks
+// above run while there is no window and the direct attach bails —
+// the badge then waits for the debounced scan. Attaching directly
+// when the label gains a window closes that gap; the window-wide
+// dedupe keeps this from doubling the fast-path badge.
+- (void)didMoveToWindow {
+    %orig;
+    FBPAttachBadgeForViewIfMatch((UIView *)self);
+}
+
 %end
 
 // Every ComponentKit cell in the app is a UICollectionViewCell
@@ -2199,12 +2594,26 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
     %orig;
     FBPAttachBadgeForViewIfMatch((UIView *)self);
     FBPRequestVerifiedBadgeScan();
+    FBPApplyFakeFollowersToRichText((id)self);
 }
 
 - (void)setAttributedText:(NSAttributedString *)attributedText {
     %orig;
     FBPAttachBadgeForViewIfMatch((UIView *)self);
     FBPRequestVerifiedBadgeScan();
+    FBPApplyFakeFollowersToRichText((id)self);
+}
+
+// Root cause 17, continued: same window gap as the UILabel hook
+// above — text set before the view joins a window bails the direct
+// attach, so the badge waits for the debounced scan. Attach directly
+// when the view gains a window instead. FBRichTextComponentView is
+// forward-declared, so the window is checked inside
+// FBPAttachBadgeForViewIfMatch (after the cast to UIView *), never
+// as `self.window` here.
+- (void)didMoveToWindow {
+    %orig;
+    FBPAttachBadgeForViewIfMatch((UIView *)self);
 }
 
 %end
@@ -2221,6 +2630,7 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
     id delegate = [(id)self delegate];
     if ([delegate isKindOfClass:UIView.class]) FBPAttachBadgeForViewIfMatch((UIView *)delegate);
     FBPRequestVerifiedBadgeScan();
+    FBPApplyFakeFollowersToRichText((id)self);
 }
 
 %end

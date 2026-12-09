@@ -68,6 +68,22 @@ static NSString *const kSuiteName = @"com.shajon.fbplus";
         // until the user also enters their exact display name.
         FBPKeyFakeVerifiedBadge : @NO,
         FBPKeyFakeVerifiedName  : @"",
+        // The badge lift is a Settings value the user can nudge
+        // themselves (Appearance > "Nâng tích lên (điểm)"); 2pt is
+        // the profile main name's measured offset (root cause 16).
+        FBPKeyFakeVerifiedLift  : @2,
+        // Size, colour and icon are Settings values too, all
+        // defaulting to the current look (13/15/19pt, Facebook
+        // blue, checkmark.seal.fill) so nothing changes until the
+        // user picks something else.
+        FBPKeyFakeVerifiedSizeOffset : @0,
+        FBPKeyFakeVerifiedColor : @"blue",
+        FBPKeyFakeVerifiedIcon  : @"checkmark.seal.fill",
+        // Off by default: custom follower counts are cosmetic, like
+        // the badge, and do nothing until numbers are entered.
+        FBPKeyFakeFollowers     : @NO,
+        FBPKeyFakeFollowerCount : @"",
+        FBPKeyFakeFollowingCount : @"",
         // Off by default: this unlocks Facebook's paid subscriber UI (and the
         // Meta AI quotas) for preview, so it stays a deliberate opt-in rather
         // than something installing the tweak silently switches on.

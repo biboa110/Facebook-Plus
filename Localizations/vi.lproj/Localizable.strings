@@ -1,3 +1,13 @@
+"alert.fakefollowercount.message" = "Nhập số người theo dõi muốn hiện trên trang cá nhân, ví dụ 10.234.";
+"alert.fakefollowercount.placeholder" = "Số người theo dõi";
+"alert.fakefollowingcount.message" = "Nhập số đang theo dõi muốn hiện trên trang cá nhân.";
+"alert.fakefollowingcount.placeholder" = "Số đang theo dõi";
+"alert.fakeverifiedicon.message" = "Nhập một emoji hoặc tên SF Symbol, ví dụ 👑 hoặc star.fill. Để trống dùng tích mặc định.";
+"alert.fakeverifiedicon.placeholder" = "👑 hoặc star.fill";
+"alert.fakeverifiedlift.message" = "Nhập số điểm muốn nâng tích lên, ví dụ 4. Áp dụng sau khi mở lại Facebook.";
+"alert.fakeverifiedlift.placeholder" = "Số điểm, ví dụ 4";
+"alert.fakeverifiedsize.message" = "Nhập số điểm cộng thêm vào cỡ mặc định, ví dụ 2 để to hơn, -2 để nhỏ hơn. Áp dụng sau khi mở lại Facebook.";
+"alert.fakeverifiedsize.placeholder" = "Số điểm, ví dụ 2";
 "alert.fakeverifiedname.message" = "Nhập tên hiển thị của bạn đúng như Facebook đang hiện — cùng chính tả, dấu và khoảng trắng. Huy hiệu chỉ hiện bên cạnh đúng tên đó.";
 "alert.fakeverifiedname.placeholder" = "Tên hiển thị của bạn";
 "alert.metaplus.confirm" = "Bật";
@@ -128,6 +138,7 @@
 
 
 "footer.confirm" = "Một lời nhắc xuất hiện trước khi thao tác diễn ra. Hủy sẽ dừng lại.";
+"footer.fakefollowers" = "Chỉ hiện trên máy này, để cho đẹp. Đây không phải số thật và người khác không thấy.";
 "footer.fakeverified" = "Chỉ hiện trên máy này, để cho đẹp. Đây không phải xác minh của Meta và người khác không thấy.";
 "footer.feedClutter" = "Ẩn các mục “Những người bạn có thể biết / Nhóm nên tham gia / Dành cho bạn” trên bảng tin.";
 "footer.metaplus" = "Chỉ xem trước. Các tính năng phía máy chủ sẽ không hoạt động.";
@@ -188,11 +199,29 @@
 "row.downloadreels.title" = "Tải Reels";
 "row.downloadstories.desc" = "Hiện nút tải xuống khi xem Story.";
 "row.downloadstories.title" = "Tải Story";
+"row.fakefollowercount.desc" = "Số người theo dõi muốn hiện trên trang cá nhân, ví dụ 10.234.";
+"row.fakefollowercount.title" = "Số người theo dõi";
+"row.fakefollowers.desc" = "Hiện số người theo dõi và đang theo dõi tự đặt trên trang cá nhân. Chỉ hiện trên máy này.";
+"row.fakefollowers.title" = "Số người theo dõi giả";
+"row.fakefollowingcount.desc" = "Số đang theo dõi muốn hiện trên trang cá nhân.";
+"row.fakefollowingcount.title" = "Số đang theo dõi";
 "row.fakeverified.desc" = "Hiện dấu tích xanh bên cạnh tên hiển thị của bạn trên bài đăng và bình luận của bạn. Chỉ hiện trên máy này.";
 "row.fakeverified.title" = "Huy hiệu xác minh giả";
+"row.fakeverifiedcolor.blue" = "Xanh";
+"row.fakeverifiedcolor.desc" = "Màu của dấu tích.";
+"row.fakeverifiedcolor.gold" = "Vàng";
+"row.fakeverifiedcolor.pink" = "Hồng";
+"row.fakeverifiedcolor.rainbow" = "Cầu vồng";
+"row.fakeverifiedcolor.title" = "Màu tích";
+"row.fakeverifiedicon.desc" = "Nhập một emoji hoặc tên SF Symbol, ví dụ 👑 hoặc star.fill. Để trống dùng tích mặc định.";
+"row.fakeverifiedicon.title" = "Icon tích";
+"row.fakeverifiedlift.desc" = "Số điểm nâng dấu tích ở tên trang cá nhân lên trên.";
+"row.fakeverifiedlift.title" = "Nâng tích lên (điểm)";
 "row.fakeverifiedname.desc" = "Tên hiển thị chính xác mà huy hiệu khớp theo.";
 "row.fakeverifiedname.notset" = "Chưa đặt";
 "row.fakeverifiedname.title" = "Tên xác minh";
+"row.fakeverifiedsize.desc" = "Số điểm cộng thêm vào cỡ mặc định, ví dụ 2 để to hơn, -2 để nhỏ hơn.";
+"row.fakeverifiedsize.title" = "Cỡ tích";
 "row.feedlike.desc" = "Yêu cầu xác nhận trước khi gửi lượt thích trên bảng tin và Reels.";
 "row.feedlike.title" = "Xác nhận lượt thích";
 "row.fonts.desc" = "Đổi phông chữ văn bản của ứng dụng.";

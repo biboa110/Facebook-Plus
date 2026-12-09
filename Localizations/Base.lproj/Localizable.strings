@@ -1,3 +1,13 @@
+"alert.fakefollowercount.message" = "Enter the followers count to show on your profile, for example 10,234.";
+"alert.fakefollowercount.placeholder" = "Followers count";
+"alert.fakefollowingcount.message" = "Enter the following count to show on your profile.";
+"alert.fakefollowingcount.placeholder" = "Following count";
+"alert.fakeverifiedicon.message" = "Enter an emoji or an SF Symbol name, for example 👑 or star.fill. Leave empty for the default check.";
+"alert.fakeverifiedicon.placeholder" = "👑 or star.fill";
+"alert.fakeverifiedlift.message" = "Enter how many points to raise the badge, for example 4. Applies after reopening Facebook.";
+"alert.fakeverifiedlift.placeholder" = "Points, for example 4";
+"alert.fakeverifiedsize.message" = "Enter the points to add to the default size, for example 2 for bigger or -2 for smaller. Applies after reopening Facebook.";
+"alert.fakeverifiedsize.placeholder" = "Points, for example 2";
 "alert.fakeverifiedname.message" = "Enter your display name exactly as Facebook shows it — same spelling, accents and spaces. The badge only appears next to that exact name.";
 "alert.fakeverifiedname.placeholder" = "Your display name";
 "alert.metaplus.confirm" = "Enable";
@@ -128,6 +138,7 @@
 
 
 "footer.confirm" = "A prompt appears before the action goes through. Cancel stops it.";
+"footer.fakefollowers" = "Only visible on this device, for looks. These are not real numbers and nobody else sees them.";
 "footer.fakeverified" = "Local only, for looks. This is not Meta verification and nobody else sees it.";
 "footer.feedClutter" = "Hides the “you may know / should join / for you” units.";
 "footer.metaplus" = "Preview only. Server-side features will not work.";
@@ -188,11 +199,29 @@
 "row.downloadreels.title" = "Download Reels";
 "row.downloadstories.desc" = "Show the download button while viewing Stories.";
 "row.downloadstories.title" = "Download Stories";
+"row.fakefollowercount.desc" = "The followers count shown on your profile, for example 10,234.";
+"row.fakefollowercount.title" = "Followers count";
+"row.fakefollowers.desc" = "Show custom follower and following counts on your profile. Only visible on this device.";
+"row.fakefollowers.title" = "Fake Followers";
+"row.fakefollowingcount.desc" = "The following count shown on your profile.";
+"row.fakefollowingcount.title" = "Following count";
 "row.fakeverified.desc" = "Shows a blue check next to your own display name on your posts and comments. Only visible on this device.";
 "row.fakeverified.title" = "Fake Verified Badge";
+"row.fakeverifiedcolor.blue" = "Blue";
+"row.fakeverifiedcolor.desc" = "The colour of the check.";
+"row.fakeverifiedcolor.gold" = "Gold";
+"row.fakeverifiedcolor.pink" = "Pink";
+"row.fakeverifiedcolor.rainbow" = "Rainbow";
+"row.fakeverifiedcolor.title" = "Badge colour";
+"row.fakeverifiedicon.desc" = "Enter an emoji or an SF Symbol name, for example 👑 or star.fill. Leave empty for the default check.";
+"row.fakeverifiedicon.title" = "Badge icon";
+"row.fakeverifiedlift.desc" = "Points to raise the badge on the profile name.";
+"row.fakeverifiedlift.title" = "Raise badge (points)";
 "row.fakeverifiedname.desc" = "The exact display name the badge matches.";
 "row.fakeverifiedname.notset" = "Not set";
 "row.fakeverifiedname.title" = "Verified Name";
+"row.fakeverifiedsize.desc" = "Points added to the default size — 2 for bigger, -2 for smaller.";
+"row.fakeverifiedsize.title" = "Badge size";
 "row.feedlike.desc" = "Asks before sending a like on feed posts and Reels.";
 "row.feedlike.title" = "Confirm Like";
 "row.fonts.desc" = "Change the app’s text font.";
