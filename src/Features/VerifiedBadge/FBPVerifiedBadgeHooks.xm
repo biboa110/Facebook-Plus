@@ -1286,21 +1286,25 @@ static BOOL FBPTextHasFollowersLine(NSString *text) {
 /// launch (class/frame only, never text): it proves the subtitle was
 /// reached, and the flags say why nothing changed — toggle off, or
 /// no counts entered. Without it, a silent function and a missing
-/// subtitle look identical in the log (build #28).
-static void FBPLogFakeFollowersSeenOnce(UIView *view) {
+/// subtitle look identical in the log (build #28). `source` says
+/// where the line was seen from (label / rich / rich-direct / plain
+/// / text / accessibility), so build #30 can tell a found-but-
+/// unwritable subtitle from a subtitle that was never reached.
+static void FBPLogFakeFollowersSeenOnce(UIView *view, NSString *source) {
     static BOOL logged = NO;
     if (logged || !view) return;
     logged = YES;
     BOOL toggleOn = FBPEnabled(FBPKeyFakeFollowers);
     NSString *followerCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount];
     NSString *followingCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount];
-    FBPDiag(@"fakeFollowers", @"seen %@ frame=(%.0f,%.0f,%.0f,%.0f) toggle=%d hasFollowers=%d hasFollowing=%d",
+    FBPDiag(@"fakeFollowers", @"seen %@ frame=(%.0f,%.0f,%.0f,%.0f) toggle=%d hasFollowers=%d hasFollowing=%d src=%@",
             NSStringFromClass([view class]),
             CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
             CGRectGetWidth(view.frame), CGRectGetHeight(view.frame),
             toggleOn ? 1 : 0,
             (followerCount.length > 0) ? 1 : 0,
-            (followingCount.length > 0) ? 1 : 0);
+            (followingCount.length > 0) ? 1 : 0,
+            source ?: @"?");
 }
 
 /// Rewrites a UILabel's followers line with the custom counts, if
@@ -1325,7 +1329,7 @@ static void FBPApplyFakeFollowersToLabel(UILabel *label) {
     if (!text.length) return;
     NSArray<NSArray *> *edits = FBPFakeFollowersEdits(text);
     if (!edits) {
-        if (FBPTextHasFollowersLine(text)) FBPLogFakeFollowersSeenOnce(label);
+        if (FBPTextHasFollowersLine(text)) FBPLogFakeFollowersSeenOnce(label, @"label");
         return;
     }
     NSString *replaced = FBPStringByApplyingFakeFollowersEdits(text, edits);
@@ -1987,6 +1991,84 @@ static void FBPInlineHolderSetString(FBPInlineHolder *holder, NSAttributedString
 
 /// Same rewrite for a rich-text view (FBRichTextComponentView) or a
 /// text layer (FBRichTextLayer). Build #28 proved the old version
+/// Plain-text fallback for the followers rewrite (build #30): the
+/// profile subtitle lives in Bloks views (BKBloksFlexboxView /
+/// FoATextKitView) whose text no attributed-string API exposes —
+/// the build #29 log had no follower lines at all, while the badge
+/// still reads the profile name from the same views through
+/// FBPViewDisplayText. So check the view's display text here: a
+/// plain `text` property is rewritten through setText:, a TextKit
+/// storage through its own editing calls, and a text that only lives
+/// in the accessibility label logs `seen` with its source instead
+/// of staying silent. Text fields are never touched. Only called
+/// from FBPApplyFakeFollowersToRichText, after the
+/// attributed-string paths found nothing. The scan visits every
+/// view, so each subtitle half ("1 người theo dõi" and
+/// "1 đang theo dõi", separate views) gets its own call and its own
+/// number replaced independently.
+static void FBPApplyFakeFollowersToPlainText(UIView *view) {
+    if (!view) return;
+    if ([view isKindOfClass:UITextField.class] || [view isKindOfClass:UITextView.class]) return;
+    NSString *displayText = FBPViewDisplayText(view);
+    if (!displayText.length) return;
+    if (!FBPTextHasFollowersLine(displayText)) return;
+    NSArray<NSArray *> *edits = FBPFakeFollowersEdits(displayText);
+    // A plain `text` property whose value is the display text:
+    // rewrite the numbers through its setter.
+    NSString *plainText = nil;
+    if ([view respondsToSelector:@selector(text)]) {
+        id v = [(id)view text];
+        if ([v isKindOfClass:NSString.class]) plainText = v;
+    }
+    if (plainText.length && [plainText isEqualToString:displayText] &&
+        [view respondsToSelector:@selector(setText:)] && edits) {
+        NSString *replaced = FBPStringByApplyingFakeFollowersEdits(plainText, edits);
+        if (replaced) {
+            [(id)view setText:replaced];
+            FBPDiag(@"fakeFollowers", @"replaced plain text %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+                    NSStringFromClass([view class]),
+                    CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
+                    CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
+            return;
+        }
+    }
+    // A TextKit storage whose string is the display text: mutate
+    // the storage and the view re-renders from it.
+    if ([view respondsToSelector:@selector(textStorage)] && edits) {
+        id storage = [(id)view textStorage];
+        if ([storage isKindOfClass:NSMutableAttributedString.class] &&
+            [[(NSAttributedString *)storage string] isEqualToString:displayText]) {
+            NSString *replaced = FBPStringByApplyingFakeFollowersEdits(displayText, edits);
+            if (replaced) {
+                NSMutableAttributedString *s = (NSMutableAttributedString *)storage;
+                [s beginEditing];
+                for (NSArray *edit in edits) [s replaceCharactersInRange:[edit[0] rangeValue] withString:edit[1]];
+                [s endEditing];
+                FBPDiag(@"fakeFollowers", @"replaced text storage %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+                        NSStringFromClass([view class]),
+                        CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
+                        CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
+                return;
+            }
+        }
+    }
+    // The line was reached but there is nothing writable here:
+    // record where the text lives (attr = an attributed string
+    // with no setter, text = a plain property with no setter,
+    // accessibility = label only) so the next log says so.
+    NSString *source = @"accessibility";
+    if ([view respondsToSelector:@selector(attributedText)]) {
+        id v = [(id)view attributedText];
+        if ([v isKindOfClass:NSAttributedString.class] && ((NSAttributedString *)v).length) source = @"attr";
+    }
+    if ([source isEqualToString:@"accessibility"] && [view respondsToSelector:@selector(attributedString)]) {
+        id v = [(id)view attributedString];
+        if ([v isKindOfClass:NSAttributedString.class] && ((NSAttributedString *)v).length) source = @"attr";
+    }
+    if ([source isEqualToString:@"accessibility"] && plainText.length) source = @"text";
+    FBPLogFakeFollowersSeenOnce(view, source);
+}
+
 /// could not see the profile subtitle: it only ever read the
 /// holder's OWN attributed string, but the subtitle lives where the
 /// name does — in a descendant text view or a text layer — so on the
@@ -2033,7 +2115,7 @@ static void FBPApplyFakeFollowersToRichText(id holder) {
                     return;
                 }
             }
-            if (FBPTextHasFollowersLine(text)) FBPLogFakeFollowersSeenOnce(view);
+            if (FBPTextHasFollowersLine(text)) FBPLogFakeFollowersSeenOnce(view, @"rich");
             return;
         }
         // No settable holder for this view: fall through to the
@@ -2050,12 +2132,18 @@ static void FBPApplyFakeFollowersToRichText(id holder) {
         id v = [(id)holder attributedString];
         if ([v isKindOfClass:NSAttributedString.class]) attr = v;
     }
-    if (!attr.length) return;
+    if (!attr.length) {
+        // No attributed string anywhere on this holder: try the
+        // plain-text fallback (build #30) for view holders. Layer
+        // holders have no display text to fall back to.
+        if ([holder isKindOfClass:UIView.class]) FBPApplyFakeFollowersToPlainText((UIView *)holder);
+        return;
+    }
     NSString *text = attr.string;
     NSArray<NSArray *> *edits = FBPFakeFollowersEdits(text);
     if (!edits) {
         if ([holder isKindOfClass:UIView.class] && FBPTextHasFollowersLine(text)) {
-            FBPLogFakeFollowersSeenOnce((UIView *)holder);
+            FBPLogFakeFollowersSeenOnce((UIView *)holder, @"rich-direct");
         }
         return;
     }
@@ -2545,6 +2633,18 @@ static void FBPScanWindowForVerifiedBadge(void) {
 
     UIWindow *window = FBPVerifiedBadgeKeyWindow();
     if (!window) return;
+
+    // Fake-followers prefs, logged once per launch (build #30): the
+    // build #29 log had no follower lines at all, so this proves the
+    // prefs were read even when the subtitle is never reached.
+    static BOOL loggedFollowerPrefs = NO;
+    if (!loggedFollowerPrefs) {
+        loggedFollowerPrefs = YES;
+        FBPDiag(@"fakeFollowers", @"prefs toggle=%d hasFollowers=%d hasFollowing=%d",
+                FBPEnabled(FBPKeyFakeFollowers) ? 1 : 0,
+                ([FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount].length > 0) ? 1 : 0,
+                ([FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount].length > 0) ? 1 : 0);
+    }
 
     BOOL enabled = FBPEnabled(FBPKeyFakeVerifiedBadge);
     NSString *target = enabled ? FBPVerifiedBadgeTargetName() : nil;
