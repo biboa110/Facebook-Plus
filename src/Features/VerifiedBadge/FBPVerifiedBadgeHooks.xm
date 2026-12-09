@@ -443,6 +443,29 @@
 //     stored name is displayed in the same cell (walk up from the
 //     text view, check each ancestor's subtree), which is what
 //     stops it firing on somebody else's profile.
+//   * Root cause 22 — the build #42 layer setters NEVER fire for
+//     the profile either (user report 18:13 09/12/26: "Vẫn k đc e").
+//     The 18:11-18:13 log (toggle on, profile rendered, profile-name
+//     badge attached) contains zero "layer line" / "nameGate" /
+//     "payload" lines. Proven against the decrypted Facebook 588.1.0
+//     IPA, not guessed: the subtitle is drawn by Swift FOALabel
+//     hosting a FoATextKitView, which receives its text through
+//     -setFoAContext: — that selector has exactly ONE caller in the
+//     whole binary (FOALabel -layoutSubviews), and FoATextKitView is
+//     instantiated only by FOALabel. The string is copied into the
+//     context's _textStorage by direct ivar assignment, never through
+//     any NSTextStorage editing API (setAttributedString: has 7
+//     thunk-callers in FBSharedFramework, none in FoA code), so the
+//     FBRichText setters never see it; FBRichTextComponentView has
+//     exactly one method of its own and setAttributedText: exists
+//     nowhere in the FBRichText hierarchy. The fix hooks
+//     FoATextKitView -setFoAContext: (plus -layoutSubviews as a
+//     backstop) and rewrites the numbers inside the context's
+//     _textStorage after %orig, before the layer draws — still no
+//     overlay, no added view. Known limit: the text is measured
+//     before the hook runs, so a much wider fake number could
+//     truncate; the user's 9 / 199 are short, so this should not
+//     bite.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -508,6 +531,18 @@
 // is built. Forward-declared: the class is not in the tweak's
 // headers, and only the hooked init is used.
 @interface BKBloksTrustedPayload : NSObject
+@end
+
+// FoATextKit (FBSharedFramework). The profile subtitle is drawn by
+// Swift FOALabel hosting a FoATextKitView; the view receives its
+// text through -setFoAContext:, which is the fake-followers hook
+// point (root cause 22). Forward-declared: neither class is in the
+// tweak's headers, and only the hooked methods are used. Verified
+// against the Facebook 588.1.0 IPA: FoATextKitView is a UIView
+// subclass with _ctx @8 (FoATextKitContext), whose _textStorage
+// @16 holds the drawn string.
+@class FoATextKitContext;
+@interface FoATextKitView : UIView
 @end
 
 // Tag for the badge image view, found again with -viewWithTag: rather than
@@ -1740,6 +1775,78 @@ static NSAttributedString *FBPApplyFakeFollowersToAttributedString(NSAttributedS
         }
     }
     return rewritten;
+}
+
+/// The fake-followers rewrite at the FoA layer (root cause 22).
+/// `ctx` is the FoATextKitContext a FoATextKitView just received
+/// (or already holds): the profile subtitle's numbers live in its
+/// _textStorage, filled by direct ivar assignment from FOALabel's
+/// attributedText — no NSTextStorage editing API is ever called on
+/// the fill path, which is why the FBRichText setters never saw
+/// it. Rewrites the numbers inside that storage before the layer
+/// draws, so the fake numbers render natively with the subtitle's
+/// own font and colour. `view` is only the name gate's anchor.
+/// The followers-line check runs first, so a label that is not a
+/// subtitle costs only a string scan. Logs flags only, never text:
+/// once per launch, the first FoA context seen, the first
+/// name-gate pass with a rewrite, and the first name-gate miss.
+/// Idempotent: an already-fake string is a no-op, and it runs on
+/// every call because layoutSubviews can rebuild the context from
+/// FOALabel's still-real attributedText. The context's
+/// _originalAttributedString snapshot is left alone: the layout
+/// was already measured from the real string before the hook runs,
+/// and a rebuild goes through layoutSubviews again, so the
+/// snapshot cannot resurrect the real numbers.
+static void FBPApplyFakeFollowersToFoAContext(FoATextKitContext *ctx, UIView * _Nullable view) {
+    if (!ctx) return;
+    // FoATextKitContext is forward-declared: reach its storage
+    // through the runtime, never as a typed property.
+    Ivar storageIvar = class_getInstanceVariable(objc_getClass("FoATextKitContext"), "_textStorage");
+    if (!storageIvar) return;
+    NSTextStorage *storage = (NSTextStorage *)object_getIvar(ctx, storageIvar);
+    if (!storage) return;
+    // NSTextStorage IS a mutable attributed string: the storage
+    // itself is the string the layout manager draws from.
+    NSAttributedString *current = (NSAttributedString *)storage;
+    NSString *plain = current.string;
+    if (!FBPStringIsFollowersLine(plain)) return;
+    NSString *realFollowers = nil, *realFollowing = nil;
+    FBPRealCountsInSubtitleLine(plain, &realFollowers, &realFollowing);
+    if (!realFollowers.length && !realFollowing.length) return;
+    if (!FBPEnabled(FBPKeyFakeFollowers)) return;
+    NSString *fakeFollowers = [[FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *fakeFollowing = [[FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount]
+        stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!fakeFollowers.length && !fakeFollowing.length) return;
+    NSString *name = FBPVerifiedBadgeTargetName();
+    if (!name) return;
+    static BOOL loggedFoaCtx = NO;
+    if (!loggedFoaCtx) {
+        loggedFoaCtx = YES;
+        FBPDiag(@"fakeFollowers", @"foa ctx=1");
+    }
+    if (!view || !FBPAncestorSubtreeContainsName(view, name)) {
+        static BOOL loggedFoaGateMiss = NO;
+        if (!loggedFoaGateMiss) {
+            loggedFoaGateMiss = YES;
+            FBPDiag(@"fakeFollowers", @"foa nameGate=0 skipped=1");
+        }
+        return;
+    }
+    BOOL didRewrite = NO;
+    NSAttributedString *rewritten = FBPAttributedStringByApplyingFakeFollowers(current, fakeFollowers, fakeFollowing,
+                                                                                 &didRewrite);
+    if (!didRewrite) return;
+    // The FoA storage overrides forward setAttributedString: to
+    // super (verified by disassembly), so this replaces the drawn
+    // string in place, attributes intact.
+    [storage setAttributedString:rewritten];
+    static BOOL loggedFoaRewrite = NO;
+    if (!loggedFoaRewrite) {
+        loggedFoaRewrite = YES;
+        FBPDiag(@"fakeFollowers", @"foa nameGate=1 rewritten=1");
+    }
 }
 
 static void FBPApplyVerifiedBadgeToLabel(UILabel *label) {
@@ -3165,6 +3272,37 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
 
 %end
 
+// Fake followers, FoA layer (root cause 22): the profile subtitle
+// is drawn by Swift FOALabel hosting a FoATextKitView, and the text
+// reaches it through -setFoAContext: — exactly one caller in the
+// whole binary (FOALabel -layoutSubviews), so this hook fires for
+// the subtitle while the FBRichText setters above never do. The
+// numbers are rewritten inside the context's text storage after
+// %orig, before the layer draws — no view is added and nothing is
+// painted over the real text.
+%hook FoATextKitView
+
+- (void)setFoAContext:(FoATextKitContext *)ctx {
+    %orig;
+    FBPApplyFakeFollowersToFoAContext(ctx, (UIView *)self);
+}
+
+// Belt and braces: layoutSubviews can rebuild the context from
+// FOALabel's still-real attributedText, so re-apply here when the
+// storage still holds the real numbers. Idempotent: an
+// already-fake string is a no-op.
+- (void)layoutSubviews {
+    %orig;
+    // FoATextKitView is forward-declared: reach its context
+    // through the runtime, never as a typed property.
+    Ivar ctxIvar = class_getInstanceVariable(objc_getClass("FoATextKitView"), "_ctx");
+    if (!ctxIvar) return;
+    FoATextKitContext *ctx = (FoATextKitContext *)object_getIvar(self, ctxIvar);
+    FBPApplyFakeFollowersToFoAContext(ctx, (UIView *)self);
+}
+
+%end
+
 // A view mounted outside a collection cell — a profile-header view, for
 // example — triggers a scan when it appears in a window. The scan itself
 // is deferred, so this hook does no hierarchy work inline and its cost
@@ -3210,8 +3348,10 @@ static void FBPAttachBadgeForViewIfMatch(UIView *view) {
 // -handleExternalAction:fromViewModel: (Instant Experience). The
 // profile tree never passes through it, so this hook is kept for
 // Instant Experience payloads only; the profile subtitle is handled
-// by the render-layer rewrite in FBRichTextLayer /
-// FBRichTextComponentView (see FBPApplyFakeFollowersToAttributedString).
+// by the FoA rewrite in FoATextKitView -setFoAContext: (see
+// FBPApplyFakeFollowersToFoAContext), with the FBRichTextLayer /
+// FBRichTextComponentView render-layer rewrite kept as a backstop
+// for other surfaces.
 // If this selector does not exist on the installed Facebook build,
 // %init logs and the hook is a no-op.
 %hook BKBloksTrustedPayload
