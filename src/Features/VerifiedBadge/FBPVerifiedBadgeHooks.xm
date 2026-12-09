@@ -349,6 +349,52 @@
 //     was not final yet. The remaining delay is only Facebook's own
 //     async text arrival, which no tweak can speed up: the badge
 //     cannot appear before the name text exists.
+//   * Root cause 18 — the fake follower count still does not show
+//     (user report 10:15 09/12/26, build #30). The build #30 log
+//     proves the prefs are read and the subtitle IS found —
+//     "fakeFollowers seen BKBloksFlexboxView frame=(0,0,99,25)
+//     src=accessibility" — but there is no "replaced" line: the
+//     subtitle text lives ONLY in the accessibility label of a
+//     Bloks view, and every rewrite path needs a settable string
+//     (setText: / textStorage / setAttributedString:) that the
+//     FoATextKitView/CoreText rendering does not expose. Fixed:
+//     the subtitle half is covered with an opaque overlay label
+//     showing the whole fake line (the whole line, not just the
+//     number: a number-only patch would eat the following word
+//     whenever the fake number is wider than the real one, e.g.
+//     "199" over "1"). The overlay sits on the subtitle view's
+//     superview at the view's own frame, in the subtitle's own
+//     font/colour (resolved from a text layer or storage when
+//     possible, else 15pt secondary text) on the nearest
+//     non-clear background up the chain, and it is repositioned
+//     on every scan pass and removed when the toggle goes off or
+//     the counts empty, so the real number returns.
+//   * Root cause 19 — root cause 13 is back: the profile-feed
+//     header's overlay disappears again (user report 10:15
+//     09/12/26, build #30: "Lai mat tich bai viet"). The build #30
+//     log shows the 330pt header alternating "attach
+//     inline+overlay" with lone "attach inline" (spacer installed,
+//     no overlay), and the screenshot shows the gap with no check
+//     while the top-bar badge renders fine. The only exits between
+//     the inline log and the overlay attach are the off-screen
+//     return (impossible: badge x=111 on a 430pt screen) and the
+//     window-wide dedupe's silent return after refreshing a badge
+//     on ANOTHER host. That badge can be live at that instant and
+//     gone a moment later: the 330pt feed header and the 286pt
+//     post-detail header are the same post rendered twice (both
+//     badge=(111,2), nameW=106, font=15), so during navigation the
+//     dedupe refreshes the detail's badge and the feed host gets
+//     nothing — then the detail view is popped with its badge and
+//     the feed header keeps a bare gap. Fixed: a successful refresh
+//     on another host no longer returns — this host gets its own
+//     badge too (the refresh puts the other badge exactly on the
+//     target window point, and this host's badge lands on the same
+//     point, so the two overlap exactly and the user sees one
+//     check). FBPBadgeIsLiveForTarget is also hardened: the badge
+//     must be in a window, with no hidden/transparent ancestor
+//     and no clipping ancestor hiding it. The sweep now logs every
+//     removal (class/frame, spacer flag) so a future disappearance
+//     leaves a trace.
 //   * Diagnostics: FBPTraceFire fires once per call site per launch, so
 //     it cannot say which view got a badge. Attach and scan-summary
 //     lines now go through FBPDiag (class + frame only, never the text).
@@ -412,6 +458,13 @@
 // Tag for the badge image view, found again with -viewWithTag: rather than
 // re-created, so repeated scans cannot stack duplicate badges.
 static const NSInteger kFBPVerifiedBadgeTag = 0xFB01;
+
+// Tag for the fake-followers overlay label (build #31): a plain UILabel
+// that covers a Bloks subtitle line whose text lives only in the
+// accessibility label, showing the fake line. Distinct from the badge
+// tag: the sweep, the badge dedupe and the scan's badge prune must
+// never see it as a badge, and it must never be swept as one.
+static const NSInteger kFBPFakeFollowersOverlayTag = 0xFB02;
 
 // Forward declaration: the contains-match helper is defined with the
 // window scan below, but the UILabel fast path above it needs it too.
@@ -1043,10 +1096,26 @@ static BOOL FBPBadgeIsLiveForTarget(UIView *badge, NSString *target) {
     if (badge.hidden || badge.alpha <= 0.01) return NO;
     UIView *host = badge.superview;
     if (!host || host.hidden || host.alpha <= 0.01) return NO;
-    UIWindow *window = FBPVerifiedBadgeKeyWindow();
-    if (window) {
-        CGRect frameInWindow = [badge convertRect:badge.bounds toView:window];
-        if (!CGRectIntersectsRect(frameInWindow, window.bounds)) return NO;
+    // Build #31: the badge must actually be IN a window. A badge on a
+    // host that was removed from the window (a popped screen, a cell
+    // in the reuse pool) can still pass every check below — its
+    // convertRect still lands inside the window bounds — and then
+    // suppress the live occurrence's own badge.
+    UIWindow *window = badge.window ?: FBPVerifiedBadgeKeyWindow();
+    if (!window) return NO;
+    CGRect frameInWindow = [badge convertRect:badge.bounds toView:window];
+    if (!CGRectIntersectsRect(frameInWindow, window.bounds)) return NO;
+    // No hidden / transparent ancestor, and no clipping ancestor
+    // hiding it: a badge scrolled out of its scroll view, or outside
+    // a clipsToBounds container, still has a window rect that
+    // intersects the window (convertRect does not account for
+    // ancestor clipping), so the window check above cannot see it.
+    for (UIView *ancestor = host; ancestor && ancestor != window; ancestor = ancestor.superview) {
+        if (ancestor.hidden || ancestor.alpha <= 0.01) return NO;
+        if (ancestor.clipsToBounds) {
+            CGRect frameInAncestor = [badge convertRect:badge.bounds toView:ancestor];
+            if (!CGRectIntersectsRect(frameInAncestor, ancestor.bounds)) return NO;
+        }
     }
     for (UIView *child in host.subviews) {
         if (child.tag == kFBPVerifiedBadgeTag) continue;
@@ -1118,16 +1187,27 @@ static void FBPAttachLabelBadge(UILabel *label, CGPoint point, CGFloat nameWidth
         // Root cause 13: a well-placed badge only suppresses this
         // attach when it is live. A stale badge on a rebuilt cell's
         // old host is dropped so this label gets its own badge.
+        // Build #31: a successful refresh on ANOTHER host (the dedupe
+        // search excludes this label's own badges, so `existing` is
+        // always elsewhere) no longer returns. The refreshed badge
+        // still belongs to the other host, which can disappear at any
+        // moment (navigation pop, cell reuse), leaving this label
+        // bare — the same bare-gap failure as the superview path.
+        // Fall through and attach on this label too: the refresh puts
+        // the other badge exactly on the target window point, and
+        // this label's badge lands on the same point, so the two
+        // overlap exactly and the user sees one check.
+        BOOL refreshedElsewhere = NO;
         if (wellPlaced) {
             NSString *liveTarget = FBPVerifiedBadgeTargetName();
             if (liveTarget && FBPBadgeIsLiveForTarget(existing, liveTarget)) {
                 // Live-update, same as the superview path below: a
                 // colour/icon change must reach a badge already on
                 // screen instead of freezing the old one.
-                if (FBPRefreshBadgeInPlace(existing, label, point, size)) return;
+                refreshedElsewhere = FBPRefreshBadgeInPlace(existing, label, point, size);
             }
         }
-        [existing removeFromSuperview];
+        if (!refreshedElsewhere) [existing removeFromSuperview];
     }
     if (FBPAttachBadgeAtPoint(label, point, size)) {
         FBPTraceFire("verifiedBadge.attached");
@@ -1324,6 +1404,10 @@ static void FBPLogFakeFollowersSeenOnce(UIView *view, NSString *source) {
 static void FBPApplyFakeFollowersToLabel(UILabel *label) {
     static BOOL applying = NO;
     if (applying) return;
+    // Our own overlay label is already fake: never rewrite it (its
+    // text would consume the once-per-launch "seen" log, and its
+    // setText: would re-enter this helper on every placement).
+    if (label.tag == kFBPFakeFollowersOverlayTag) return;
     if (FBPViewIsInOwnSettings(label) || FBPViewIsInAlert(label)) return;
     NSString *text = FBPVerifiedBadgeLabelText(label);
     if (!text.length) return;
@@ -1989,6 +2073,211 @@ static void FBPInlineHolderSetString(FBPInlineHolder *holder, NSAttributedString
     }
 }
 
+/// The font size and colour the subtitle in `view` paints with, for
+/// the fake-followers overlay. The Bloks subtitle exposes no
+/// attributed string, so there is nothing to measure directly; these
+/// are the only places its style survives: a CATextLayer in the
+/// view's layer tree (its fontSize and foregroundColor), a TextKit
+/// storage or a `font` property on the view or a descendant, else
+/// the 15pt secondary-text fallback (Facebook's profile subtitle
+/// size). A height-based guess is deliberately NOT used: a 25pt
+/// subtitle view is a 15pt line with padding, and dividing its
+/// height by 1.15 would overshoot to ~22pt.
+static void FBPSubtitleStyleForView(UIView *view, UIFont **outFont, UIColor **outColor) {
+    NSMutableArray<CALayer *> *layers = [NSMutableArray arrayWithObject:view.layer];
+    NSInteger visited = 0;
+    while (layers.count && visited < 64) {
+        CALayer *layer = layers[0];
+        [layers removeObjectAtIndex:0];
+        visited++;
+        if ([layer isKindOfClass:CATextLayer.class]) {
+            CATextLayer *textLayer = (CATextLayer *)layer;
+            if (textLayer.fontSize > 0) {
+                UIFont *font = nil;
+                CFTypeRef layerFont = textLayer.font;
+                if (layerFont && CFGetTypeID(layerFont) == CTFontGetTypeID()) {
+                    font = (__bridge_transfer UIFont *)CTFontCreateCopyWithAttributes(
+                        (CTFontRef)layerFont, textLayer.fontSize, NULL, NULL);
+                }
+                if (!font) font = [UIFont systemFontOfSize:textLayer.fontSize];
+                if (outFont) *outFont = font;
+                if (outColor && textLayer.foregroundColor) {
+                    *outColor = [UIColor colorWithCGColor:textLayer.foregroundColor];
+                }
+                return;
+            }
+        }
+        for (CALayer *sub in layer.sublayers) [layers addObject:sub];
+    }
+    NSMutableArray<UIView *> *views = [NSMutableArray arrayWithObject:view];
+    visited = 0;
+    while (views.count && visited < 120) {
+        UIView *candidate = views[0];
+        [views removeObjectAtIndex:0];
+        visited++;
+        if ([candidate respondsToSelector:@selector(textStorage)]) {
+            id storage = [(id)candidate textStorage];
+            if ([storage isKindOfClass:NSAttributedString.class] &&
+                ((NSAttributedString *)storage).length > 0) {
+                NSAttributedString *attr = (NSAttributedString *)storage;
+                UIFont *font = FBPFontAtIndex(attr, 0);
+                if (font) {
+                    if (outFont) *outFont = font;
+                    if (outColor) {
+                        id color = [attr attribute:NSForegroundColorAttributeName
+                                           atIndex:0 effectiveRange:NULL];
+                        if ([color isKindOfClass:UIColor.class]) *outColor = color;
+                    }
+                    return;
+                }
+            }
+        }
+        if ([candidate respondsToSelector:@selector(font)]) {
+            UIFont *v = (UIFont *)[(id)candidate font];
+            if ([v isKindOfClass:UIFont.class]) {
+                if (outFont) *outFont = v;
+                return;
+            }
+        }
+        for (UIView *sub in candidate.subviews) [views addObject:sub];
+    }
+    if (outFont) *outFont = [UIFont systemFontOfSize:15];
+    if (outColor) *outColor = UIColor.secondaryLabel;
+}
+
+// The overlay for `view` (a subtitle half), if one was placed: kept
+// as an associated object on the view so a re-layout that moves the
+// view still finds its overlay instead of orphaning it. The view
+// retains the overlay; the overlay never retains the view.
+static char kFBPFakeFollowersOverlayKey;
+
+/// Removes the fake-followers overlay for the subtitle half in
+/// `view`, if one is on its superview: the real number shows again.
+/// Found through the association first, then by frame origin (a
+/// straggler from before the association existed). Logs
+/// class/frame/geometry only, never text.
+static void FBPRemoveFakeFollowersOverlayForView(UIView *view) {
+    UIView *parent = view.superview;
+    UILabel *associated = objc_getAssociatedObject(view, &kFBPFakeFollowersOverlayKey);
+    if (associated) {
+        objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        if (associated.superview) {
+            [associated removeFromSuperview];
+            FBPDiag(@"fakeFollowers", @"overlay removed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+                    NSStringFromClass([view class]),
+                    CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
+                    CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
+        }
+    }
+    if (!parent) return;
+    for (UIView *sub in [parent.subviews copy]) {
+        if (sub.tag != kFBPFakeFollowersOverlayTag) continue;
+        if (sub == (UIView *)associated) continue;
+        if (fabs(CGRectGetMinX(sub.frame) - CGRectGetMinX(view.frame)) > 2.0 ||
+            fabs(CGRectGetMinY(sub.frame) - CGRectGetMinY(view.frame)) > 2.0) continue;
+        [sub removeFromSuperview];
+        FBPDiag(@"fakeFollowers", @"overlay removed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+                NSStringFromClass([view class]),
+                CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
+                CGRectGetWidth(view.frame), CGRectGetHeight(view.frame));
+    }
+}
+
+/// Covers the subtitle half in `view` with an opaque label showing
+/// `fakeLine` — the WHOLE line with the number replaced, not just
+/// the number. A number-only patch would eat the following word
+/// whenever the fake number is wider than the real one (the user's
+/// "199" over the real "1" would hide the "d" of "dang theo doi");
+/// the whole line reproduces the rest identically, so visually only
+/// the number changes. The label is a subview of the subtitle
+/// view's superview at the view's own frame, so it is not clipped
+/// to the view's width (a long fake line may run past it) and it
+/// scrolls and dies with the header. Font/colour come from the
+/// subtitle's own style when resolvable, else 15pt secondary text;
+/// the backdrop is the nearest non-clear background up the ancestor
+/// chain, so the real number hides behind the same colour the
+/// header paints on. Repositioned/restyled in place when the prefs
+/// or the layout change. Logs class/frame/geometry only, never text.
+static void FBPPlaceFakeFollowersOverlay(UIView *view, NSString *fakeLine) {
+    UIView *parent = view.superview;
+    if (!parent || !fakeLine.length) return;
+    UIFont *font = nil;
+    UIColor *color = nil;
+    FBPSubtitleStyleForView(view, &font, &color);
+    if (!font) font = [UIFont systemFontOfSize:15];
+    if (!color) color = UIColor.secondaryLabel;
+    CGFloat lineWidth = ceil([fakeLine sizeWithAttributes:@{ NSFontAttributeName : font }].width) + 2.0;
+    UIColor *backdrop = nil;
+    for (UIView *v = view; v; v = v.superview) {
+        UIColor *bg = v.backgroundColor;
+        if (bg && ![bg isEqual:UIColor.clearColor]) { backdrop = bg; break; }
+    }
+    if (!backdrop) backdrop = UIColor.systemBackground;
+    CGRect frame = CGRectMake(CGRectGetMinX(view.frame), CGRectGetMinY(view.frame),
+                              lineWidth, CGRectGetHeight(view.frame));
+    UILabel *overlay = objc_getAssociatedObject(view, &kFBPFakeFollowersOverlayKey);
+    if (overlay && overlay.superview != parent) {
+        [overlay removeFromSuperview];
+        overlay = nil;
+    }
+    if (!overlay) {
+        for (UIView *sub in parent.subviews) {
+            if (sub.tag != kFBPFakeFollowersOverlayTag) continue;
+            if (![sub isKindOfClass:UILabel.class]) continue;
+            if (fabs(CGRectGetMinX(sub.frame) - CGRectGetMinX(frame)) > 2.0 ||
+                fabs(CGRectGetMinY(sub.frame) - CGRectGetMinY(frame)) > 2.0) continue;
+            overlay = (UILabel *)sub;
+            break;
+        }
+    }
+    if (overlay) {
+        BOOL changed = ![overlay.text isEqualToString:fakeLine] ||
+                       !CGRectEqualToRect(overlay.frame, frame) ||
+                       overlay.font.pointSize != font.pointSize ||
+                       ![overlay.font.fontName isEqualToString:font.fontName] ||
+                       ![overlay.textColor isEqual:color] ||
+                       ![overlay.backgroundColor isEqual:backdrop];
+        if (!changed) return;
+        overlay.text = fakeLine;
+        overlay.font = font;
+        overlay.textColor = color;
+        overlay.backgroundColor = backdrop;
+        overlay.frame = frame;
+        [parent bringSubviewToFront:overlay];
+        objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, overlay,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        FBPDiag(@"fakeFollowers", @"overlay refreshed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+                NSStringFromClass([view class]),
+                CGRectGetMinX(frame), CGRectGetMinY(frame),
+                CGRectGetWidth(frame), CGRectGetHeight(frame));
+        return;
+    }
+    overlay = [[UILabel alloc] initWithFrame:frame];
+    overlay.tag = kFBPFakeFollowersOverlayTag;
+    overlay.text = fakeLine;
+    overlay.font = font;
+    overlay.textColor = color;
+    overlay.backgroundColor = backdrop;
+    overlay.opaque = YES;
+    overlay.numberOfLines = 1;
+    overlay.textAlignment = NSTextAlignmentLeft;
+    overlay.userInteractionEnabled = NO;
+    [parent addSubview:overlay];
+    [parent bringSubviewToFront:overlay];
+    if (![parent isKindOfClass:UIScrollView.class] &&
+        ![parent isKindOfClass:UICollectionViewCell.class] &&
+        ![parent isKindOfClass:UITableViewCell.class]) {
+        parent.clipsToBounds = NO;
+    }
+    objc_setAssociatedObject(view, &kFBPFakeFollowersOverlayKey, overlay,
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    FBPDiag(@"fakeFollowers", @"overlay placed %@ frame=(%.0f,%.0f,%.0f,%.0f)",
+            NSStringFromClass([view class]),
+            CGRectGetMinX(frame), CGRectGetMinY(frame),
+            CGRectGetWidth(frame), CGRectGetHeight(frame));
+}
+
 /// Same rewrite for a rich-text view (FBRichTextComponentView) or a
 /// text layer (FBRichTextLayer). Build #28 proved the old version
 /// Plain-text fallback for the followers rewrite (build #30): the
@@ -2052,6 +2341,45 @@ static void FBPApplyFakeFollowersToPlainText(UIView *view) {
             }
         }
     }
+    // No writable path (the Bloks subtitle: the text lives only in
+    // the accessibility label, build #30). Cover it with an opaque
+    // overlay showing the fake line instead of staying silent — see
+    // FBPPlaceFakeFollowersOverlay. Only when the fake line differs
+    // from the real one; when it does not (the fake count already
+    // equals the real one), drop any overlay left from an earlier
+    // count instead. A line carrying BOTH markers is a container's
+    // combined label, not one subtitle half's own line — the halves
+    // carry one marker each, and the scan visits them separately,
+    // so covering the container would put the full line at the
+    // container's origin, which is not where the subtitle starts.
+    // Likewise a real line far wider than its view is not this
+    // view's own line (the view is sized for its text).
+    if (edits) {
+        NSString *replaced = FBPStringByApplyingFakeFollowersEdits(displayText, edits);
+        if (replaced) {
+            BOOL hasFollowersMarker =
+                ([displayText rangeOfString:@"người theo dõi" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                 [displayText rangeOfString:@"followers" options:NSCaseInsensitiveSearch].location != NSNotFound);
+            BOOL hasFollowingMarker =
+                ([displayText rangeOfString:@"đang theo dõi" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                 [displayText rangeOfString:@"Following" options:NSCaseInsensitiveSearch].location != NSNotFound);
+            if (hasFollowersMarker && hasFollowingMarker) {
+                FBPLogFakeFollowersSeenOnce(view, @"combined");
+                return;
+            }
+            UIFont *measureFont = nil;
+            FBPSubtitleStyleForView(view, &measureFont, NULL);
+            if (!measureFont) measureFont = [UIFont systemFontOfSize:15];
+            CGFloat realWidth = ceil([displayText sizeWithAttributes:@{ NSFontAttributeName : measureFont }].width);
+            if (realWidth > CGRectGetWidth(view.bounds) * 1.6 + 8.0) {
+                FBPLogFakeFollowersSeenOnce(view, @"wide");
+                return;
+            }
+            FBPPlaceFakeFollowersOverlay(view, replaced);
+            return;
+        }
+        FBPRemoveFakeFollowersOverlayForView(view);
+    }
     // The line was reached but there is nothing writable here:
     // record where the text lives (attr = an attributed string
     // with no setter, text = a plain property with no setter,
@@ -2083,15 +2411,27 @@ static void FBPApplyFakeFollowersToRichText(id holder) {
     static BOOL applying = NO;
     if (applying) return;
     if (!holder) return;
+    // Our own overlay label is already fake: never rewrite it.
+    if ([holder isKindOfClass:UIView.class] && ((UIView *)holder).tag == kFBPFakeFollowersOverlayTag) return;
     if ([holder isKindOfClass:UIView.class]) {
         UIView *view = (UIView *)holder;
         if (FBPViewIsInOwnSettings(view) || FBPViewIsInAlert(view)) return;
         // Cheap gates first: with the feature off (the default) this
-        // costs two pref reads per view and no hierarchy walk.
-        if (!FBPEnabled(FBPKeyFakeFollowers)) return;
+        // costs two pref reads per view and no hierarchy walk. The
+        // overlay must be removed on these paths too (build #31):
+        // turning the toggle off or clearing the counts has to bring
+        // the real number back, and the overlay is our own view —
+        // nothing else removes it.
+        if (!FBPEnabled(FBPKeyFakeFollowers)) {
+            FBPRemoveFakeFollowersOverlayForView(view);
+            return;
+        }
         NSString *followerCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowerCount];
         NSString *followingCount = [FBPPrefs.shared stringForKey:FBPKeyFakeFollowingCount];
-        if (!followerCount.length && !followingCount.length) return;
+        if (!followerCount.length && !followingCount.length) {
+            FBPRemoveFakeFollowersOverlayForView(view);
+            return;
+        }
         FBPInlineHolder inlineHolder;
         BOOL found = FBPFindInlineHolder(view, @"người theo dõi", &inlineHolder);
         if (!found) found = FBPFindInlineHolder(view, @"followers", &inlineHolder);
@@ -2542,6 +2882,24 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
         // attach when it is live. A stale badge on a rebuilt cell's
         // old host is dropped so this host gets its own badge instead
         // of the live header keeping a bare gap.
+        // Build #31 (root cause 13 is back): a well-placed LIVE badge
+        // on ANOTHER host still must not suppress this host's own
+        // badge. The dedupe search excludes badges on this host, so
+        // `existing` is always elsewhere — and that host can vanish
+        // at any moment (navigation pop, cell reuse / re-parenting),
+        // leaving this host with the inline spacer and no visible
+        // check: the profile-feed header's bare gap (build #30 log:
+        // "attach inline" with no following overlay, over and over,
+        // while the 286pt detail header kept its own). So a
+        // successful refresh no longer returns: this host gets its
+        // own badge too. The refresh puts the other badge exactly on
+        // the target window point, and this host's badge lands on the
+        // same point, so the two overlap exactly and the user sees
+        // one check; when the other host goes away, this host's badge
+        // is still there. FBPAttachBadgeAtPoint reuses this host's
+        // existing badge when there is one, so the steady state is
+        // one silent reposition per pass, not a new badge per pass.
+        BOOL refreshedElsewhere = NO;
         if (wellPlaced && FBPBadgeIsLiveForTarget(existing, target)) {
             // Live-update: a colour/icon/size/lift change must reach
             // a badge that is already on screen — returning here used
@@ -2549,9 +2907,9 @@ static void FBPAttachBadgeForMatch(UIView *view, NSString *target) {
             // 6pt well-placed window) until the host was rebuilt.
             // Refresh it in place; if it is the wrong kind for the
             // current icon, drop it so a fresh one attaches below.
-            if (FBPRefreshBadgeInPlace(existing, superview, badgePoint, size)) return;
+            refreshedElsewhere = FBPRefreshBadgeInPlace(existing, superview, badgePoint, size);
         }
-        [existing removeFromSuperview];
+        if (!refreshedElsewhere) [existing removeFromSuperview];
     }
     if (FBPAttachBadgeAtPoint(superview, badgePoint, size)) {
         FBPTraceFire("verifiedBadge.attached.superview");
@@ -2661,7 +3019,9 @@ static void FBPScanWindowForVerifiedBadge(void) {
         UIView *view = stack.lastObject;
         [stack removeLastObject];
         if (++visited > 4000) break;
-        if (view.tag == kFBPVerifiedBadgeTag) continue; // never scan a badge
+        // Never scan a badge — or our own followers overlay (its text
+        // is already fake, and it must not be re-matched or re-written).
+        if (view.tag == kFBPVerifiedBadgeTag || view.tag == kFBPFakeFollowersOverlayTag) continue;
         // The tweak's own settings UI: the self-test badge lives here and
         // the rows show the stored name — never scan or sweep this subtree.
         // NOTE: this must be the tweak-class check, NOT containsString:@"FBP":
@@ -2767,7 +3127,20 @@ static void FBPScanWindowForVerifiedBadge(void) {
         // and repositioned on the next attach pass instead. The
         // toggle-off cleanup pass (target == nil) is exempt: it
         // strips the spacers first, so this guard cannot block it.
-        if (target && FBPHostHasInlineSpacer(host, storedName)) continue;
+        BOOL hasSpacer = FBPHostHasInlineSpacer(host, storedName);
+        if (target && hasSpacer) continue;
+        // Build #31: log the removal (class/frame only) so the next
+        // log shows when an overlay was swept away. A spacer-bearing
+        // host must never reach this line while the toggle is on
+        // (the guard above keeps it), so spacer=1 here would prove
+        // the guard failed; in the toggle-off cleanup pass the
+        // spacers were stripped first, so spacer=1 there would prove
+        // a strip was missed.
+        FBPDiag(@"verifiedBadge", @"sweep removed %@ frame=(%.0f,%.0f,%.0f,%.0f) spacer=%d",
+                NSStringFromClass([host class]),
+                CGRectGetMinX(host.frame), CGRectGetMinY(host.frame),
+                CGRectGetWidth(host.frame), CGRectGetHeight(host.frame),
+                hasSpacer ? 1 : 0);
         FBPRemoveVerifiedBadgeFromView(host);
     }
 
